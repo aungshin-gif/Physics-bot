@@ -26,17 +26,24 @@ from group_admin import (
 
 WEEKDAYS = ("mon", "tue", "wed", "thu", "fri", "sat", "sun")
 DAY_NAMES = ("တနင်္လာ", "အင်္ဂါ", "ဗုဒ္ဓဟူး", "ကြာသပတေး", "သောကြာ", "စနေ", "တနင်္ဂနွေ")
+WEEKLY_DAY_NAMES = ("Monday", "Tuesday", "Wednesday", "Thursday", "Friday")
 SEND_HOUR = 4
 RETRY_WINDOW_MINUTES = 5
 TIMETABLE_DAYS = {"timetable:today": 0, "timetable:tomorrow": 1}
+WEEKLY_CALLBACK = "timetable:weekly"
+TIMETABLE_CALLBACKS = {*TIMETABLE_DAYS, WEEKLY_CALLBACK}
+CLASS_LABELS = {"Lecture": "📖 Lecture", "Practical": "🔬 Practical", "Tutorial": "📝 Tutorial"}
 TIME_RANGE_SEPARATOR = re.compile(r"\s*[–—-]\s*")
 
 
 def timetable_keyboard():
-    return {"inline_keyboard": [[
-        {"text": "📅 Today", "style": "success", "callback_data": "timetable:today"},
-        {"text": "🗓 Tomorrow", "style": "primary", "callback_data": "timetable:tomorrow"},
-    ]]}
+    return {"inline_keyboard": [
+        [
+            {"text": "📅 Today", "style": "success", "callback_data": "timetable:today"},
+            {"text": "🗓 Tomorrow", "style": "primary", "callback_data": "timetable:tomorrow"},
+        ],
+        [{"text": "🗂 Weekly Timetable", "style": "primary", "callback_data": WEEKLY_CALLBACK}],
+    ]}
 
 
 class TelegramError(Exception):
@@ -138,12 +145,16 @@ def format_timetable(day, timetable):
     lectures = sum(entry["type"] == "Lecture" for entry in classes)
     periods = sum(entry["periods"] for entry in practical)
     heading = f"📅 {DAY_NAMES[weekday]}နေ့ အတန်းဇယား · {day:%d-%m-%Y}"
-    summary = f"Lecture {lectures} ကြိမ် · Practical {len(practical)} ကြိမ် ({periods} ချိန်)"
+    summary = [
+        f"📖 Lecture · {lectures} ကြိမ်",
+        f"🔬 Practical · {len(practical)} ကြိမ်",
+        f"⏱ စုစုပေါင်း · {periods} ချိန်",
+    ]
     if timetable.get("room"):
-        summary = f"အခန်း {timetable['room']} · {summary}"
+        summary.insert(0, f"🏫 အခန်း {timetable['room']}")
     blocks = [
         {"type": "heading", "size": 3, "text": heading},
-        {"type": "paragraph", "text": summary},
+        {"type": "paragraph", "text": "\n".join(summary)},
     ]
     payload = {
         "rich_message": {"blocks": blocks, "skip_entity_detection": True},
@@ -158,8 +169,8 @@ def format_timetable(day, timetable):
         code = entry.get("course")
         course = timetable["courses"][code] if code else None
         title = f"{code} · {course['name']}" if course else entry["title"]
-        if entry["type"] != "Other":
-            title = f"{entry['type']}\n{title}"
+        if label := CLASS_LABELS.get(entry["type"]):
+            title = f"{label}\n{title}"
         teachers = "၊ ".join(course.get("teachers", [])) if course else ""
         # Stack complete clock times in the narrow Telegram table column.
         time_cell = "\n".join(TIME_RANGE_SEPARATOR.split(entry["time"].strip(), maxsplit=1))
@@ -198,6 +209,32 @@ def format_timetable(day, timetable):
     return payload
 
 
+def format_weekly(today, timetable):
+    monday = today - timedelta(days=today.weekday())
+    friday = monday + timedelta(days=4)
+    week_label = f"📅 {monday:%d-%m-%Y} → {friday:%d-%m-%Y}\nအတန်းဇယားကြည့်ရန် နေ့အမည်ကို နှိပ်ပါ။"
+    blocks = [
+        {"type": "heading", "size": 3, "text": "🗂 Weekly Timetable"},
+        {"type": "paragraph", "text": week_label},
+    ]
+    for offset, name in enumerate(WEEKLY_DAY_NAMES):
+        day = monday + timedelta(days=offset)
+        is_today = day == today
+        daily_blocks = format_timetable(day, timetable)["rich_message"]["blocks"]
+        details = {
+            "type": "details",
+            "summary": f"{name}{' (Today)' if is_today else ''} · {day:%d-%m}",
+            "blocks": daily_blocks[1:],
+        }
+        if is_today:
+            details["is_open"] = True
+        blocks.append(details)
+    return {
+        "rich_message": {"blocks": blocks, "skip_entity_detection": True},
+        "reply_markup": timetable_keyboard(),
+    }
+
+
 def timetable_path_from_environment():
     bundled_path = Path(__file__).resolve().with_name("timetable.json")
     legacy_render_path = Path("/etc/secrets/timetable.json")
@@ -210,9 +247,10 @@ def timetable_path_from_environment():
     return bundled_path
 
 
-def timetable_payload(day, path):
+def timetable_payload(day, path, *, weekly=False):
     try:
-        return format_timetable(day, load_timetable(path))
+        timetable = load_timetable(path)
+        return format_weekly(day, timetable) if weekly else format_timetable(day, timetable)
     except FileNotFoundError:
         raise TimetableError("Timetable file missing. Check the repository's timetable.json or the configured TIMETABLE_PATH.") from None
     except (OSError, ValueError, TypeError, KeyError, AttributeError):
@@ -374,7 +412,7 @@ def handle_update(update, token, bot, admin_id, zone, timetable_path, db):
         confirm_ban(db, api, nonce, chat_id, admin_id, bot["id"], callback["id"])
         return
     if not current["enabled"]:
-        if callback and callback.get("data") in TIMETABLE_DAYS:
+        if callback and callback.get("data") in TIMETABLE_CALLBACKS:
             api("answerCallbackQuery", callback_query_id=callback["id"], text="Timetable service ရပ်ထားပါတယ်။")
         return
     destination = {"chat_id": chat_id}
@@ -383,12 +421,12 @@ def handle_update(update, token, bot, admin_id, zone, timetable_path, db):
 
     today = datetime.now(zone).date()
     if callback:
-        days_ahead = TIMETABLE_DAYS.get(callback.get("data"))
-        if days_ahead is None or not allow_timetable_request(db, chat_id, actor):
+        action = callback.get("data")
+        if action not in TIMETABLE_CALLBACKS or not allow_timetable_request(db, chat_id, actor):
             return
-        day = today + timedelta(days=days_ahead)
+        day = today + timedelta(days=TIMETABLE_DAYS.get(action, 0))
         try:
-            payload = timetable_payload(day, timetable_path)
+            payload = timetable_payload(day, timetable_path, weekly=action == WEEKLY_CALLBACK)
         except TimetableError as error:
             logging.warning("%s", error)
             api(
@@ -415,9 +453,8 @@ def handle_update(update, token, bot, admin_id, zone, timetable_path, db):
         return
     weekday = DAY_NAMES[today.weekday()]
     welcome = (
-        f"📅 Today · {weekday}နေ့ {today:%d-%m-%Y}\n"
-        "အောက်က ခလုတ်တွေနဲ့ ဒီနေ့ သို့မဟုတ် မနက်ဖြန် အတန်းဇယားကို ကြည့်နိုင်ပါတယ်။\n"
-        "ဘာသာရပ်၊ ဆရာ/ဆရာမ၊ Lecture အချိန်နဲ့ Practical အကြိမ်ရေကို ဇယားမှာ ပြထားပါတယ်။"
+        f"📅 ဒီနေ့ · {weekday}နေ့ {today:%d-%m-%Y}\n"
+        "ဒီနေ့၊ မနက်ဖြန် သို့မဟုတ် တစ်ပတ်စာ အတန်းဇယားကို အောက်က ခလုတ်တွေနဲ့ ကြည့်နိုင်ပါတယ်။"
     )
     api(
         "sendRichMessage", **destination, reply_markup=timetable_keyboard(),

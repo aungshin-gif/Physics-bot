@@ -43,9 +43,9 @@ For the 04:00 Myanmar reminder, create a **separate Render Cron Job** using the 
 - Add the bot to the target group. If it was already present when the webhook was enabled, send `/register@YourBotUsername` as the configured admin in that group.
 - In a private chat with the bot, use `/admin` to open the admin panel. Choose **Group list** and tap the destination group. Use **Search groups** or `/gps name` to find it. The configured bot admin must also be a Telegram admin in the group to select it.
 - Use **Stop service** to pause the timetable commands, buttons, and scheduled reminder. Use **Resume service** to re-enable them. The private admin panel remains available.
-- In the selected group, `/ask` opens the welcome message and the Today and Tomorrow buttons. These buttons update the same Telegram message with the corresponding timetable, including in forum topics.
+- In the selected group, `/ask` opens the welcome message and the Today, Tomorrow, and Weekly Timetable buttons. The buttons update the same Telegram message, including in forum topics. The weekly view shows the current Monday–Friday in expandable sections and opens today's section on weekdays.
 - Use the **Mute** or **Ban** keys for instructions. In the selected group, reply to the member's message with `/mute@YourBotUsername 60` or `/ban@YourBotUsername`. The same admin must tap **Confirm Ban** within 60 seconds to complete a ban. Mute requires a supergroup. The bot needs Telegram's **Restrict Members** admin permission. Telegram can remove a banned member's previous messages in a supergroup.
 
-The webhook ignores repeated Telegram update IDs for 48 hours. Timetable requests are limited to three per user per ten seconds and fifteen per group per minute. Replay history and admin settings persist across restarts with PostgreSQL or a persistent SQLite disk.
+The webhook ignores repeated Telegram update IDs for 48 hours. Timetable requests are limited to four per user per ten seconds and fifteen per group per minute. Replay history and admin settings persist across restarts with PostgreSQL or a persistent SQLite disk.
 
 Keep your Telegram token and service secrets out of public commits. The repository timetable includes the class schedule and lecturer names.
