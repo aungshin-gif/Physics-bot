@@ -23,14 +23,15 @@ Create a Python Web Service from `main`.
 | Start Command | `python bot.py --webhook` |
 | Health Check Path | `/healthz` |
 | `TELEGRAM_BOT_TOKEN` | Your BotFather token |
-| `TELEGRAM_WEBHOOK_SECRET` | A random secret, for example from `openssl rand -hex 32` |
+| `TELEGRAM_WEBHOOK_SECRET` | Optional. The service generates a secret at startup if this is absent or invalid. |
+| `REMINDER_SECRET` | A separate random secret shared with the Cron Job, for example from `openssl rand -hex 32`. |
 | `TELEGRAM_ADMIN_ID` | Your positive Telegram user ID. Get it by sending `/whoami` to the bot privately, then set this value and redeploy. |
 | `TIMETABLE_PATH` | `/etc/secrets/timetable.json` when using a Render Secret File |
 | `BOT_STATE_PATH` | A writable file on the service's persistent disk, e.g. `/var/data/physics.sqlite3` with the disk mounted at `/var/data` |
 
 Upload the real timetable as a Render Secret File named `timetable.json`. Render supplies `PORT` and `RENDER_EXTERNAL_URL`, which the bot uses to register its HTTPS webhook. Its SQLite database stores the discovered groups, selected group, service status, and sent reminders. On a plan with ephemeral storage, group selection and stop status can reset when the platform replaces the instance. Use persistent storage for durable settings.
 
-For the 04:00 Myanmar reminder, create a **separate Render Cron Job** using the same repository and build command. Set the cron expression to `30 21 * * *` (UTC) and the run command to `python bot.py --trigger-reminder`. Set `BOT_SERVICE_URL` to the public HTTPS origin of the Web Service and set its `TELEGRAM_WEBHOOK_SECRET` to the same value as the Web Service. Remove any older `--send-once` cron configuration when switching to this setup. The Cron Job asks the Web Service to send the reminder using the selected group and service state. A free Web Service can take longer to answer while waking up.
+For the 04:00 Myanmar reminder, create a **separate Render Cron Job** using the same repository and build command. Set the cron expression to `30 21 * * *` (UTC) and the run command to `python bot.py --trigger-reminder`. Set `BOT_SERVICE_URL` to the public HTTPS origin of the Web Service and put the same `REMINDER_SECRET` on both services. Remove any older `--send-once` cron configuration when switching to this setup. The Cron Job asks the Web Service to send the reminder using the selected group and service state. A free Web Service can take longer to answer while waking up.
 
 ## Group and admin controls
 
@@ -38,6 +39,8 @@ For the 04:00 Myanmar reminder, create a **separate Render Cron Job** using the 
 - In a private chat with the bot, use `/admin` to open the admin panel. Choose **Group list** and tap the destination group. Use **Search groups** or `/gps name` to find it. The configured bot admin must also be a Telegram admin in the group to select it.
 - Use **Stop service** to pause the timetable commands, buttons, and scheduled reminder. Use **Resume service** to re-enable them. The private admin panel remains available.
 - In the selected group, `/ask` opens the welcome message and the Today and Tomorrow buttons. These buttons post the corresponding timetable in the same group or topic.
-- Use the **Mute** or **Ban** keys for instructions. In the selected group, reply to the member's message with `/mute@YourBotUsername 60` or `/ban@YourBotUsername`. Mute requires a supergroup. The bot needs Telegram's **Restrict Members** admin permission. Telegram can remove a banned member's previous messages in a supergroup.
+- Use the **Mute** or **Ban** keys for instructions. In the selected group, reply to the member's message with `/mute@YourBotUsername 60` or `/ban@YourBotUsername`. The same admin must tap **Confirm Ban** within 60 seconds to complete a ban. Mute requires a supergroup. The bot needs Telegram's **Restrict Members** admin permission. Telegram can remove a banned member's previous messages in a supergroup.
+
+The webhook ignores repeated Telegram update IDs for 48 hours. Timetable requests are limited to three per user per ten seconds and fifteen per group per minute. The SQLite file must persist across restarts for replay history and admin settings to persist.
 
 Keep your Telegram token and the real timetable out of public commits. The example uses fictional class information.

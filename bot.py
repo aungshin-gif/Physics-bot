@@ -6,6 +6,7 @@ import json
 import logging
 import os
 import re
+import secrets
 import sqlite3
 import time
 from contextlib import closing
@@ -13,14 +14,15 @@ from datetime import datetime, timedelta
 from functools import partial
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
+from threading import BoundedSemaphore
 from urllib.error import HTTPError, URLError
 from urllib.parse import urlsplit
-from urllib.request import Request, urlopen
+from urllib.request import HTTPRedirectHandler, Request, build_opener
 from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
 from group_admin import (
-    admin_action, admin_menu, group_list, init_state, membership_is_admin,
-    moderate, open_state, remember_group, selection,
+    accept_update, admin_action, admin_menu, allow_timetable_request, confirm_ban,
+    group_list, init_state, membership_is_admin, moderate, open_state, remember_group, selection,
 )
 
 WEEKDAYS = ("mon", "tue", "wed", "thu", "fri", "sat", "sun")
@@ -41,6 +43,37 @@ class TelegramError(Exception):
     pass
 
 
+class NoRedirect(HTTPRedirectHandler):
+    def redirect_request(self, req, fp, code, msg, headers, newurl):
+        return None
+
+
+http_client = build_opener(NoRedirect())
+
+
+class WebhookServer(ThreadingHTTPServer):
+    def __init__(self, server_address, handler):
+        self.slots = BoundedSemaphore(24)
+        super().__init__(server_address, handler)
+
+    def process_request(self, request, client_address):
+        if not self.slots.acquire(blocking=False):
+            self.shutdown_request(request)
+            return
+        try:
+            request.settimeout(15)
+            super().process_request(request, client_address)
+        except BaseException:
+            self.slots.release()
+            raise
+
+    def process_request_thread(self, request, client_address):
+        try:
+            super().process_request_thread(request, client_address)
+        finally:
+            self.slots.release()
+
+
 def telegram(token, method, **payload):
     request = Request(
         f"https://api.telegram.org/bot{token}/{method}",
@@ -48,7 +81,7 @@ def telegram(token, method, **payload):
         headers={"Content-Type": "application/json"},
     )
     try:
-        with urlopen(request, timeout=15) as response:
+        with http_client.open(request, timeout=15) as response:
             result = json.load(response)
     except HTTPError as error:
         raise TelegramError(f"Telegram {method} failed (HTTP {error.code}).") from None
@@ -219,7 +252,8 @@ def handle_update(update, token, bot, admin_id, zone, timetable_path, db):
         active = new_member["status"] in {"member", "administrator"} or (
             new_member["status"] == "restricted" and new_member.get("is_member")
         )
-        remember_group(db, member_update["chat"], active)
+        if not active or member_update.get("from", {}).get("id") == admin_id:
+            remember_group(db, member_update["chat"], active)
         return
 
     callback = update.get("callback_query")
@@ -227,6 +261,12 @@ def handle_update(update, token, bot, admin_id, zone, timetable_path, db):
     chat = message.get("chat", {})
     chat_id = chat.get("id")
     actor = (callback or message).get("from", {}).get("id")
+    if not isinstance(actor, int) or actor <= 0:
+        return
+    if callback and message.get("from", {}).get("id") != bot["id"]:
+        return
+    if not callback and any(message.get(field) for field in ("forward_origin", "via_bot", "sender_chat")):
+        return
     text = message.get("text", "").split(maxsplit=1)
     command, _, username = text[0].lower().partition("@") if text else ("", "", "")
     if not callback and username and username != bot["username"].lower():
@@ -262,7 +302,11 @@ def handle_update(update, token, bot, admin_id, zone, timetable_path, db):
     if chat_id != current["chat_id"]:
         return
     if not callback and actor == admin_id and command in {"/mute", "/ban"}:
-        moderate(api, chat, message, admin_id, bot["id"], command, argument)
+        moderate(db, api, chat, message, admin_id, bot["id"], command, argument)
+        return
+    if callback and actor == admin_id and callback.get("data", "").startswith("confirm-ban:"):
+        nonce = callback["data"].removeprefix("confirm-ban:")
+        confirm_ban(db, api, nonce, chat_id, admin_id, bot["id"], callback["id"])
         return
     if not current["enabled"]:
         if callback and callback.get("data") in TIMETABLE_DAYS:
@@ -275,7 +319,7 @@ def handle_update(update, token, bot, admin_id, zone, timetable_path, db):
     today = datetime.now(zone).date()
     if callback:
         days_ahead = TIMETABLE_DAYS.get(callback.get("data"))
-        if days_ahead is None:
+        if days_ahead is None or not allow_timetable_request(db, chat_id, actor):
             return
         day = today + timedelta(days=days_ahead)
         payload = format_timetable(day, load_timetable(timetable_path))
@@ -286,7 +330,7 @@ def handle_update(update, token, bot, admin_id, zone, timetable_path, db):
             logging.warning("%s", error)
         return
 
-    if command != "/ask":
+    if command != "/ask" or not allow_timetable_request(db, chat_id, actor):
         return
     weekday = DAY_NAMES[today.weekday()]
     welcome = (
@@ -298,16 +342,21 @@ def handle_update(update, token, bot, admin_id, zone, timetable_path, db):
     telegram(token, "sendMessage", **destination, text=welcome, reply_markup=timetable_keyboard())
 
 
-def webhook_secret():
-    secret = os.getenv("TELEGRAM_WEBHOOK_SECRET", "")
+def read_secret(variable, optional=False):
+    secret = os.getenv(variable, "")
+    if optional and not secret:
+        return ""
     if not re.fullmatch(r"[A-Za-z0-9_-]{16,256}", secret):
-        raise ValueError("Set TELEGRAM_WEBHOOK_SECRET to a random 16–256 character value (A–Z, a–z, 0–9, _ or -).")
+        raise ValueError(f"Set {variable} to a random 16–256 character value (A–Z, a–z, 0–9, _ or -).")
     return secret
 
 
 def service_origin(variable):
     origin = urlsplit(os.getenv(variable, ""))
-    if origin.scheme != "https" or not origin.hostname or origin.username or origin.path not in {"", "/"} or origin.query or origin.fragment:
+    if (
+        origin.scheme != "https" or not origin.hostname or origin.username is not None
+        or origin.path not in {"", "/"} or origin.query or origin.fragment
+    ):
         raise ValueError(f"Set {variable} to the public HTTPS origin of the Web Service.")
     return f"https://{origin.netloc}"
 
@@ -316,14 +365,32 @@ def trigger_reminder():
     request = Request(
         f"{service_origin('BOT_SERVICE_URL')}/remind",
         data=b"",
-        headers={"Authorization": f"Bearer {webhook_secret()}"},
+        headers={"Authorization": f"Bearer {read_secret('REMINDER_SECRET')}"},
     )
-    with urlopen(request, timeout=120):
-        logging.info("Reminder request completed.")
+    try:
+        with http_client.open(request, timeout=120):
+            logging.info("Reminder request completed.")
+    except HTTPError as error:
+        raise ValueError(f"Reminder request failed (HTTP {error.code}).") from None
+    except (URLError, TimeoutError):
+        raise ValueError("Reminder request could not reach the Web Service.") from None
 
 
 def serve_webhook(token, zone, timetable_path):
-    secret = webhook_secret()
+    try:
+        secret = read_secret("TELEGRAM_WEBHOOK_SECRET", optional=True)
+    except ValueError:
+        logging.warning("Invalid TELEGRAM_WEBHOOK_SECRET. Using an automatically generated secret.")
+        secret = ""
+    secret = secret or secrets.token_urlsafe(32)
+    try:
+        reminder_secret = read_secret("REMINDER_SECRET", optional=True)
+    except ValueError:
+        logging.warning("Invalid REMINDER_SECRET. Scheduled reminder endpoint is disabled.")
+        reminder_secret = ""
+    if reminder_secret and hmac.compare_digest(secret, reminder_secret):
+        logging.warning("REMINDER_SECRET must differ from TELEGRAM_WEBHOOK_SECRET. Scheduled reminder endpoint is disabled.")
+        reminder_secret = ""
     origin = service_origin("RENDER_EXTERNAL_URL")
     admin_id = int(os.getenv("TELEGRAM_ADMIN_ID", "0"))
     if admin_id < 0:
@@ -337,6 +404,10 @@ def serve_webhook(token, zone, timetable_path):
         init_state(db)
 
     class Handler(BaseHTTPRequestHandler):
+        def log_request(self, code="-", size="-"):
+            # Keep untrusted request targets and headers out of service logs.
+            pass
+
         def finish_response(self, status):
             self.send_response(status)
             self.send_header("Content-Length", "0")
@@ -362,23 +433,26 @@ def serve_webhook(token, zone, timetable_path):
                     raise ValueError("Invalid update length.")
                 self.connection.settimeout(15)
                 update = json.loads(self.rfile.read(length))
-                if not isinstance(update, dict):
-                    raise ValueError("Expected a Telegram update object.")
+                if not isinstance(update, dict) or type(update.get("update_id")) is not int:
+                    raise ValueError("Expected a Telegram update with an integer ID.")
+                if not 0 <= update["update_id"] < 2**63:
+                    raise ValueError("Invalid Telegram update ID.")
             except (OSError, ValueError):
                 self.finish_response(400)
                 return
             try:
                 with closing(open_state(state_path)) as db:
-                    handle_update(update, token, bot, admin_id, zone, timetable_path, db)
+                    if accept_update(db, update["update_id"]):
+                        handle_update(update, token, bot, admin_id, zone, timetable_path, db)
             except (TelegramError, sqlite3.Error, OSError, ValueError, KeyError, TypeError) as error:
-                logging.error("Telegram update failed: %s", error)
+                logging.error("Telegram update failed (%s).", type(error).__name__)
                 self.finish_response(500)
                 return
             self.finish_response(200)
 
         def remind(self):
             supplied = self.headers.get("Authorization", "").encode()
-            if not hmac.compare_digest(supplied, f"Bearer {secret}".encode()):
+            if not reminder_secret or not hmac.compare_digest(supplied, f"Bearer {reminder_secret}".encode()):
                 self.finish_response(403)
                 return
             try:
@@ -395,7 +469,7 @@ def serve_webhook(token, zone, timetable_path):
                 return
             self.finish_response(200)
 
-    with ThreadingHTTPServer(("0.0.0.0", port), Handler) as server:
+    with WebhookServer(("0.0.0.0", port), Handler) as server:
         telegram(
             token,
             "setWebhook",

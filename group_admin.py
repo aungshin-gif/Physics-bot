@@ -1,5 +1,6 @@
 """Persistent group selection and admin controls for the Telegram webhook."""
 
+import secrets
 import sqlite3
 import time
 
@@ -22,13 +23,52 @@ def init_state(db):
         CREATE TABLE IF NOT EXISTS reminders (
             chat_id INTEGER, day TEXT, PRIMARY KEY (chat_id, day)
         );
+        CREATE TABLE IF NOT EXISTS delivered_updates (
+            update_id INTEGER PRIMARY KEY, seen_at INTEGER NOT NULL
+        );
+        CREATE INDEX IF NOT EXISTS delivered_updates_age ON delivered_updates (seen_at);
+        CREATE TABLE IF NOT EXISTS timetable_requests (
+            chat_id INTEGER NOT NULL, actor_id INTEGER NOT NULL, seen_at INTEGER NOT NULL
+        );
+        CREATE INDEX IF NOT EXISTS timetable_requests_age ON timetable_requests (seen_at);
+        CREATE TABLE IF NOT EXISTS pending_bans (
+            nonce TEXT PRIMARY KEY, chat_id INTEGER NOT NULL, actor_id INTEGER NOT NULL,
+            target_id INTEGER NOT NULL, expires_at INTEGER NOT NULL
+        );
     """)
+
+
+def accept_update(db, update_id):
+    now = int(time.time())
+    with db:
+        db.execute("DELETE FROM delivered_updates WHERE seen_at < ?", (now - 172800,))
+        return db.execute(
+            "INSERT OR IGNORE INTO delivered_updates VALUES (?, ?)", (update_id, now)
+        ).rowcount == 1
+
+
+def allow_timetable_request(db, chat_id, actor_id):
+    now = int(time.time())
+    with db:
+        db.execute("DELETE FROM timetable_requests WHERE seen_at <= ?", (now - 60,))
+        group_count, actor_count = db.execute(
+            "SELECT COUNT(*), COUNT(CASE WHEN actor_id = ? AND seen_at > ? THEN 1 END) "
+            "FROM timetable_requests WHERE chat_id = ?",
+            (actor_id, now - 10, chat_id),
+        ).fetchone()
+        if group_count >= 15 or actor_count >= 3:
+            return False
+        db.execute("INSERT INTO timetable_requests VALUES (?, ?, ?)", (chat_id, actor_id, now))
+    return True
 
 
 def remember_group(db, chat, active=True):
     if chat.get("type") not in {"group", "supergroup"}:
         return
     with db:
+        if not active:
+            db.execute("UPDATE known_groups SET active = 0 WHERE chat_id = ?", (chat["id"],))
+            return
         db.execute(
             "INSERT INTO known_groups VALUES (?, ?, ?) ON CONFLICT(chat_id) DO UPDATE "
             "SET title = excluded.title, active = excluded.active",
@@ -87,6 +127,37 @@ def membership_is_admin(api, chat_id, user_id):
     return member["status"] in {"administrator", "creator"}
 
 
+def moderation_allowed(api, chat_id, actor_id, bot_id, target_id):
+    if not membership_is_admin(api, chat_id, actor_id):
+        return "ဒီ group ရဲ့ admin ပဲ လုပ်နိုင်ပါတယ်။"
+    bot = api("getChatMember", chat_id=chat_id, user_id=bot_id)
+    if bot["status"] != "administrator" or not bot.get("can_restrict_members"):
+        return "Bot ကို Restrict Members permission ပါတဲ့ admin အဖြစ် ထည့်ပေးပါ။"
+    member = api("getChatMember", chat_id=chat_id, user_id=target_id)
+    if member["status"] not in {"member", "restricted"} or member.get("user", {}).get("is_bot"):
+        return "ဒီလုပ်ဆောင်ချက်ကို group member တွေအတွက် သုံးနိုင်ပါတယ်။"
+    return None
+
+
+def confirm_ban(db, api, nonce, chat_id, actor_id, bot_id, callback_id):
+    with db:
+        result = db.execute(
+            "DELETE FROM pending_bans WHERE nonce = ? AND chat_id = ? AND actor_id = ? "
+            "AND expires_at >= ? RETURNING target_id",
+            (nonce, chat_id, actor_id, int(time.time())),
+        ).fetchone()
+    if result is None:
+        api("answerCallbackQuery", callback_query_id=callback_id, text="ဒီ Ban ခလုတ် သက်တမ်းကုန်ပါပြီ။")
+        return
+    target_id = result["target_id"]
+    error = moderation_allowed(api, chat_id, actor_id, bot_id, target_id)
+    if error:
+        api("answerCallbackQuery", callback_query_id=callback_id, text=error)
+        return
+    api("banChatMember", chat_id=chat_id, user_id=target_id, revoke_messages=False)
+    api("answerCallbackQuery", callback_query_id=callback_id, text="Member ကို ban လုပ်ပြီးပါပြီ။")
+
+
 def admin_action(db, api, admin_id, action):
     if action.startswith("group:"):
         value = action.removeprefix("group:")
@@ -116,7 +187,7 @@ def admin_action(db, api, admin_id, action):
             text=f"ရွေးထားတဲ့ group မှာ သက်ဆိုင်သူရဲ့ message ကို reply လုပ်ပြီး {command} လို့ ရိုက်ပါ။")
 
 
-def moderate(api, chat, message, actor_id, bot_id, command, argument):
+def moderate(db, api, chat, message, actor_id, bot_id, command, argument):
     chat_id = chat["id"]
 
     def send(text):
@@ -129,23 +200,29 @@ def moderate(api, chat, message, actor_id, bot_id, command, argument):
     if command == "/mute" and chat["type"] != "supergroup":
         send("Mute လုပ်ဖို့ Telegram supergroup လိုပါတယ်။")
         return
-    if not membership_is_admin(api, chat_id, actor_id):
-        send("ဒီ group ရဲ့ admin ပဲ လုပ်နိုင်ပါတယ်။")
-        return
-    bot_member = api("getChatMember", chat_id=chat_id, user_id=bot_id)
-    if bot_member["status"] != "administrator" or not bot_member.get("can_restrict_members"):
-        send("Bot ကို Restrict Members permission ပါတဲ့ admin အဖြစ် ထည့်ပေးပါ။")
-        return
-    member = api("getChatMember", chat_id=chat_id, user_id=target["id"])
-    if member["status"] not in {"member", "restricted"}:
-        send("ဒီလုပ်ဆောင်ချက်ကို group member တွေအတွက် သုံးနိုင်ပါတယ်။")
+    error = moderation_allowed(api, chat_id, actor_id, bot_id, target["id"])
+    if error:
+        send(error)
         return
     if command == "/ban":
         if argument:
             send("Ban လုပ်မယ့် message ကို reply လုပ်ပြီး /ban လို့ ရိုက်ပါ။")
             return
-        api("banChatMember", chat_id=chat_id, user_id=target["id"], revoke_messages=False)
-        send("🚫 Member ကို ban လုပ်ပြီးပါပြီ။")
+        nonce = secrets.token_urlsafe(18)
+        now = int(time.time())
+        with db:
+            db.execute("DELETE FROM pending_bans WHERE expires_at < ?", (now,))
+            db.execute(
+                "INSERT INTO pending_bans VALUES (?, ?, ?, ?, ?)",
+                (nonce, chat_id, actor_id, target["id"], now + 60),
+            )
+        api(
+            "sendMessage", chat_id=chat_id, text=f"Telegram user ID {target['id']} ကို ban လုပ်ရန် အတည်ပြုပါ။",
+            reply_parameters={"message_id": message["reply_to_message"]["message_id"]},
+            reply_markup={"inline_keyboard": [[{
+                "text": "🚫 Confirm Ban", "callback_data": f"confirm-ban:{nonce}", "style": "danger",
+            }]]},
+        )
     else:
         try:
             minutes = int(argument or "60")
