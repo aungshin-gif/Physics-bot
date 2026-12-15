@@ -274,10 +274,25 @@ def handle_update(update, token, bot, admin_id, zone, timetable_path, db):
     argument = text[1].strip() if len(text) > 1 else ""
 
     if chat.get("type") == "private":
-        if not callback and command == "/whoami" and actor == chat_id:
+        if actor != chat_id:
+            return
+        if not callback and command == "/whoami":
             api("sendMessage", chat_id=chat_id, text=f"Telegram user ID · {actor}")
             return
-        if actor != admin_id or chat_id != admin_id:
+        if actor != admin_id:
+            if not callback and command in {"/start", "/admin"} and allow_timetable_request(db, chat_id, actor):
+                if not admin_id:
+                    text = (
+                        "👋 Welcome to Physics SEM 3 Bot.\n\n"
+                        f"သင့် Telegram user ID · {actor}\n"
+                        "Bot ပိုင်ရှင်ဆိုရင် ဒီ ID ကို Render → Environment → TELEGRAM_ADMIN_ID မှာ "
+                        "ထည့်ပြီး Save and deploy လုပ်ပါ။ ပြီးရင် ဒီ chat ထဲ /admin ရိုက်ပါ။"
+                    )
+                elif command == "/admin":
+                    text = "ဒီ Telegram အကောင့်အတွက် admin ခွင့်ပြုချက် မရှိပါ။ ကိုယ့် user ID ကြည့်ရန် /whoami ရိုက်ပါ။"
+                else:
+                    text = "👋 Welcome to Physics SEM 3 Bot.\nPhysics group ထဲမှာ /ask သုံးပြီး အတန်းဇယား ကြည့်နိုင်ပါတယ်။"
+                api("sendMessage", chat_id=chat_id, text=text)
             return
         if callback:
             action = callback.get("data", "")
@@ -414,7 +429,9 @@ def serve_webhook(token, zone, timetable_path):
             self.end_headers()
 
         def do_GET(self):
-            self.finish_response(200 if self.path == "/healthz" else 404)
+            self.finish_response(200 if self.path in {"/", "/healthz"} else 404)
+
+        do_HEAD = do_GET
 
         def do_POST(self):
             if self.path == "/remind":
@@ -477,6 +494,7 @@ def serve_webhook(token, zone, timetable_path):
             secret_token=secret,
             allowed_updates=["message", "callback_query", "my_chat_member"],
         )
+        logging.info("Telegram webhook registered for @%s.", bot["username"])
         logging.info("Listening for Telegram updates on port %s.", port)
         server.serve_forever()
 

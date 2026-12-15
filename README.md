@@ -25,7 +25,7 @@ Create a Python Web Service from `main`.
 | `TELEGRAM_BOT_TOKEN` | Your BotFather token |
 | `TELEGRAM_WEBHOOK_SECRET` | Optional. The service generates a secret at startup if this is absent or invalid. |
 | `REMINDER_SECRET` | A separate random secret shared with the Cron Job, for example from `openssl rand -hex 32`. |
-| `TELEGRAM_ADMIN_ID` | Your positive Telegram user ID. Get it by sending `/whoami` to the bot privately, then set this value and redeploy. |
+| `TELEGRAM_ADMIN_ID` | Your positive Telegram user ID. Send `/start` to the bot privately for setup instructions, or use `/whoami`. Set the value and redeploy to enable the admin menu. |
 | `TIMETABLE_PATH` | `/etc/secrets/timetable.json` when using a Render Secret File |
 | `BOT_STATE_PATH` | A writable file on the service's persistent disk, e.g. `/var/data/physics.sqlite3` with the disk mounted at `/var/data` |
 
