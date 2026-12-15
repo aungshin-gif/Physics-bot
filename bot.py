@@ -63,31 +63,76 @@ def load_timetable(path):
 
 def format_timetable(day, timetable):
     weekday = day.weekday()
-    classes = timetable["days"][WEEKDAYS[weekday]]
-    lines = [f"📅 ဒီနေ့ အတန်းဇယား | {DAY_NAMES[weekday]} {day:%d-%m-%Y}"]
-    if timetable.get("room"):
-        lines.append(f"အခန်း {timetable['room']}")
+    classes = sorted(
+        timetable["days"][WEEKDAYS[weekday]],
+        key=lambda entry: datetime.strptime(
+            re.split(r"[–—-]", entry["time"], maxsplit=1)[0].strip(), "%H:%M"
+        ).time(),
+    )
     practical = [entry for entry in classes if entry["type"] == "Practical"]
     lectures = sum(entry["type"] == "Lecture" for entry in classes)
-    lines += [
-        f"Lecture {lectures} ကြိမ်",
-        f"Practical {len(practical)} ကြိမ် ({sum(entry['periods'] for entry in practical)} ချိန်)",
+    periods = sum(entry["periods"] for entry in practical)
+    heading = f"📅 {DAY_NAMES[weekday]}နေ့ အတန်းဇယား · {day:%d-%m-%Y}"
+    summary = f"Lecture {lectures} ကြိမ် · Practical {len(practical)} ကြိမ် ({periods} ချိန်)"
+    if timetable.get("room"):
+        summary = f"အခန်း {timetable['room']} · {summary}"
+    blocks = [
+        {"type": "heading", "size": 3, "text": heading},
+        {"type": "paragraph", "text": summary},
     ]
+    payload = {"rich_message": {"blocks": blocks, "skip_entity_detection": True}}
     if not classes:
-        lines += ["", "ဒီနေ့ အတန်းမရှိပါ။"]
+        blocks.append({"type": "paragraph", "text": "ဒီနေ့ အတန်းမရှိပါ။"})
+        return payload
+
+    rows = [("အချိန်", "ဘာသာရပ် / အမျိုးအစား", "ဆရာ/ဆရာမ")]
     for entry in classes:
         code = entry.get("course")
         course = timetable["courses"][code] if code else None
         title = f"{code} · {course['name']}" if course else entry["title"]
-        class_type = f" ({entry['type']})" if entry["type"] != "Other" else ""
-        lines += ["", f"🕒 {entry['time']} | {title}{class_type}"]
-        if course:
-            teachers = course.get("teachers", [])
-            lines.append("ဆရာ/ဆရာမစာရင်း · " + ("၊ ".join(teachers) if teachers else "မဖော်ပြထားပါ"))
-    message = "\n".join(lines)
-    if len(message.encode("utf-16-le")) // 2 > 4096:
-        raise ValueError("This day's timetable is too long for a Telegram message.")
-    return message
+        if entry["type"] != "Other":
+            title += f" ({entry['type']})"
+        teachers = "၊ ".join(course.get("teachers", [])) if course else ""
+        rows.append((entry["time"], title, teachers or "—"))
+
+    blocks.append({
+        "type": "table",
+        "is_bordered": True,
+        "is_striped": True,
+        "is_compact": True,
+        "cells": [
+            [
+                {"text": text, "is_header": True, "align": "left", "valign": "middle"}
+                if index == 0 else {"text": text, "align": "left", "valign": "top"}
+                for text in row
+            ]
+            for index, row in enumerate(rows)
+        ],
+    })
+    buttons = []
+    for label, style, entries in (
+        ("📋 အတန်းချိန် ကူးရန်", "success", classes),
+        ("🔬 Practical အချိန် ကူးရန်", "primary", practical),
+    ):
+        text = "\n".join(
+            f"{entry['time']}  {entry.get('course') or entry['title']}" for entry in entries
+        )
+        if 1 <= len(text) <= 256:
+            buttons.append({"text": label, "style": style, "copy_text": {"text": text}})
+    if buttons:
+        payload["reply_markup"] = {"inline_keyboard": [buttons]}
+    return payload
+
+
+def print_preview(payload):
+    for block in payload["rich_message"]["blocks"]:
+        if block["type"] == "table":
+            for row in block["cells"]:
+                print(" | ".join(cell["text"] for cell in row))
+        else:
+            print(block["text"])
+    for row in payload.get("reply_markup", {}).get("inline_keyboard", []):
+        print(" | ".join(button["text"] for button in row))
 
 
 def send_daily(connection, token, chat_id, day, message):
@@ -100,7 +145,7 @@ def send_daily(connection, token, chat_id, day, message):
         ).fetchone()
         if already_sent:
             return False
-        telegram(token, "sendMessage", chat_id=chat_id, text=message)
+        telegram(token, "sendRichMessage", chat_id=chat_id, **message)
         connection.execute("INSERT INTO reminders VALUES (?, ?)", (chat_id, date_key))
     return True
 
@@ -154,7 +199,7 @@ def main():
     try:
         if args.preview:
             day = datetime.strptime(args.preview, "%Y-%m-%d").date()
-            print(format_timetable(day, load_timetable(path)))
+            print_preview(format_timetable(day, load_timetable(path)))
             return 0
         token = os.environ.get("TELEGRAM_BOT_TOKEN", "").strip()
         if not re.fullmatch(r"[0-9]+:[A-Za-z0-9_-]+", token):
