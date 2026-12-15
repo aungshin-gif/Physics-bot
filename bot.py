@@ -183,20 +183,22 @@ def format_timetable(day, timetable):
 
 
 def timetable_path_from_environment():
+    bundled_path = Path(__file__).resolve().with_name("timetable.json")
+    legacy_render_path = Path("/etc/secrets/timetable.json")
     if configured := os.getenv("TIMETABLE_PATH"):
-        return Path(configured)
-    local_path = Path("timetable.json")
-    render_path = Path("/etc/secrets/timetable.json")
-    if os.getenv("RENDER_EXTERNAL_URL") and (render_path.is_file() or not local_path.is_file()):
-        return render_path
-    return local_path
+        path = Path(configured)
+        if path != legacy_render_path or path.exists() or not bundled_path.is_file():
+            return path
+    if not bundled_path.is_file() and legacy_render_path.is_file():
+        return legacy_render_path
+    return bundled_path
 
 
 def timetable_payload(day, path):
     try:
         return format_timetable(day, load_timetable(path))
     except FileNotFoundError:
-        raise TimetableError("Timetable file missing. Add timetable.json in Render → Environment → Secret Files.") from None
+        raise TimetableError("Timetable file missing. Check the repository's timetable.json or the configured TIMETABLE_PATH.") from None
     except (OSError, ValueError, TypeError, KeyError, AttributeError):
         raise TimetableError("Timetable file could not be read. Check the JSON and its timetable fields.") from None
 

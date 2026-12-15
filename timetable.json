@@ -1,0 +1,46 @@
+{
+  "room": "F-13",
+  "courses": {
+    "Eng 3001": {"name": "English", "teachers": []},
+    "Phys 3101": {"name": "AC Circuits and Electronics", "teachers": ["Dr Mi Mi Than", "U Sithu Oo"]},
+    "Phys 3103": {"name": "Nuclear Physics", "teachers": ["Dr Zin Mar Kyaw", "Dr Swe Zin Than"]},
+    "Phys 3105": {"name": "Quantum Mechanics", "teachers": ["Dr Zar Chi Win"]},
+    "Phys 3107": {"name": "Electromagnetic Wave Theory", "teachers": ["Dr Nyo Nyo Myint", "Daw Khin Thawdar"]},
+    "Phys 3109": {"name": "Mathematical Physics", "teachers": ["Dr Than Than Soe"]}
+  },
+  "days": {
+    "mon": [
+      {"time": "09:00–10:45", "type": "Lecture", "course": "Phys 3105", "periods": 2},
+      {"time": "10:50–12:35", "type": "Lecture", "course": "Phys 3109", "periods": 2},
+      {"time": "13:00–14:45", "type": "Practical", "course": "Phys 3103", "periods": 2},
+      {"time": "14:50–15:40", "type": "Other", "title": "Library", "periods": 1}
+    ],
+    "tue": [
+      {"time": "09:00–09:50", "type": "Lecture", "course": "Phys 3103", "periods": 1},
+      {"time": "09:55–10:45", "type": "Lecture", "course": "Eng 3001", "periods": 1},
+      {"time": "10:50–12:35", "type": "Practical", "course": "Phys 3101", "periods": 2},
+      {"time": "13:00–14:45", "type": "Practical", "course": "Phys 3105", "periods": 2},
+      {"time": "14:50–15:40", "type": "Other", "title": "Library", "periods": 1}
+    ],
+    "wed": [
+      {"time": "09:00–10:45", "type": "Practical", "course": "Phys 3107", "periods": 2},
+      {"time": "10:50–12:35", "type": "Lecture", "course": "Phys 3101", "periods": 2},
+      {"time": "13:00–14:45", "type": "Lecture", "course": "Phys 3107", "periods": 2}
+    ],
+    "thu": [
+      {"time": "09:00–09:50", "type": "Lecture", "course": "Phys 3107", "periods": 1},
+      {"time": "09:55–10:45", "type": "Lecture", "course": "Eng 3001", "periods": 1},
+      {"time": "10:50–12:35", "type": "Practical", "course": "Phys 3109", "periods": 2},
+      {"time": "13:00–13:50", "type": "Other", "title": "Law", "periods": 1},
+      {"time": "13:55–14:45", "type": "Lecture", "course": "Phys 3101", "periods": 1},
+      {"time": "14:50–15:40", "type": "Lecture", "course": "Phys 3105", "periods": 1}
+    ],
+    "fri": [
+      {"time": "09:00–10:45", "type": "Lecture", "course": "Phys 3103", "periods": 2},
+      {"time": "10:50–12:35", "type": "Tutorial", "course": "Eng 3001", "periods": 2},
+      {"time": "13:00–14:45", "type": "Other", "title": "Presentation + Discussion", "periods": 2}
+    ],
+    "sat": [],
+    "sun": []
+  }
+}
