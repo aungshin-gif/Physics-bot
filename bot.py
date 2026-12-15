@@ -7,7 +7,6 @@ import logging
 import os
 import re
 import secrets
-import sqlite3
 import time
 from contextlib import closing
 from datetime import datetime, timedelta
@@ -21,7 +20,7 @@ from urllib.request import HTTPRedirectHandler, Request, build_opener
 from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
 from group_admin import (
-    accept_update, admin_action, admin_menu, allow_timetable_request, confirm_ban,
+    DATABASE_ERRORS, accept_update, admin_action, admin_menu, allow_timetable_request, confirm_ban,
     group_list, init_state, membership_is_admin, moderate, open_state, remember_group, selection,
 )
 
@@ -217,8 +216,7 @@ def print_preview(payload):
 def send_daily(connection, token, chat_id, day, message):
     date_key = day.isoformat()
     # The write lock keeps two runners sharing this database from sending together.
-    with connection:
-        connection.execute("BEGIN IMMEDIATE")
+    with connection.write():
         if chat_id is None:
             current = selection(connection)
             if not current["enabled"] or current["chat_id"] is None:
@@ -235,11 +233,8 @@ def send_daily(connection, token, chat_id, day, message):
 
 
 def run(token, chat_id, zone, timetable_path):
-    with sqlite3.connect(os.getenv("BOT_STATE_PATH", "reminders.sqlite3"), timeout=20) as state:
-        state.execute(
-            "CREATE TABLE IF NOT EXISTS reminders (chat_id INTEGER, day TEXT, "
-            "PRIMARY KEY (chat_id, day))"
-        )
+    with closing(open_state(os.getenv("BOT_STATE_PATH", "reminders.sqlite3"))) as state:
+        init_state(state)
         logging.info("Reminder scheduled for 04:00 (%s).", zone)
         attempted_minute = None
         while True:
@@ -251,7 +246,7 @@ def run(token, chat_id, zone, timetable_path):
                     message = timetable_payload(now.date(), timetable_path)
                     if send_daily(state, token, chat_id, now.date(), message):
                         logging.info("Sent timetable for %s.", now.date())
-                except (TelegramError, sqlite3.Error, OSError, ValueError, KeyError, TypeError) as error:
+                except DATABASE_ERRORS + (TelegramError, OSError, ValueError, KeyError, TypeError) as error:
                     logging.error("Reminder attempt failed: %s", error)
             time.sleep(1)
 
@@ -338,9 +333,15 @@ def handle_update(update, token, bot, admin_id, zone, timetable_path, db):
     if not admin_id or chat.get("type") not in {"group", "supergroup"}:
         return
     if not callback and command == "/register" and actor == admin_id:
-        if membership_is_admin(api, chat_id, admin_id):
-            remember_group(db, chat)
-            logging.info("A group was registered by the bot admin.")
+        destination = {"chat_id": chat_id}
+        if message.get("is_topic_message") and message.get("message_thread_id"):
+            destination["message_thread_id"] = message["message_thread_id"]
+        if not membership_is_admin(api, chat_id, admin_id):
+            api("sendMessage", **destination, text="Group ကို စာရင်းသွင်းဖို့ ဒီ group ရဲ့ admin ဖြစ်ရပါမယ်။")
+            return
+        remember_group(db, chat)
+        api("sendMessage", **destination,
+            text="✅ Group list ထဲ ထည့်ပြီးပါပြီ။ Bot private chat မှာ /admin → Group list ကို ဖွင့်ပြီး ရွေးပါ။")
         return
 
     current = selection(db)
@@ -453,8 +454,11 @@ def serve_webhook(token, zone, timetable_path):
     port = int(os.getenv("PORT", "10000"))
     bot = telegram(token, "getMe")
     state_path = os.getenv("BOT_STATE_PATH", "reminders.sqlite3")
-    with closing(open_state(state_path)) as db:
+    database_url = os.getenv("DATABASE_URL", "").strip()
+    state_connection = partial(open_state, state_path, database_url)
+    with closing(state_connection()) as db:
         init_state(db)
+    logging.info("Group settings storage: %s.", "PostgreSQL" if database_url else "local SQLite")
 
     class Handler(BaseHTTPRequestHandler):
         def log_request(self, code="-", size="-"):
@@ -496,10 +500,10 @@ def serve_webhook(token, zone, timetable_path):
                 self.finish_response(400)
                 return
             try:
-                with closing(open_state(state_path)) as db:
+                with closing(state_connection()) as db:
                     if accept_update(db, update["update_id"]):
                         handle_update(update, token, bot, admin_id, zone, timetable_path, db)
-            except (TelegramError, sqlite3.Error, OSError, ValueError, KeyError, TypeError) as error:
+            except DATABASE_ERRORS + (TelegramError, OSError, ValueError, KeyError, TypeError) as error:
                 logging.error("Telegram update failed (%s).", type(error).__name__)
                 self.finish_response(500)
                 return
@@ -511,14 +515,18 @@ def serve_webhook(token, zone, timetable_path):
                 self.finish_response(403)
                 return
             try:
-                with closing(open_state(state_path)) as db:
+                with closing(state_connection()) as db:
                     current = selection(db)
                     if admin_id and current["enabled"] and current["chat_id"] is not None:
                         day = datetime.now(zone).date()
                         payload = timetable_payload(day, timetable_path)
                         if send_daily(db, token, None, day, payload):
                             logging.info("Sent timetable for %s.", day)
-            except (TelegramError, sqlite3.Error, OSError, ValueError, KeyError, TypeError) as error:
+            except DATABASE_ERRORS:
+                logging.error("Telegram reminder failed because the state database is unavailable.")
+                self.finish_response(500)
+                return
+            except (TelegramError, OSError, ValueError, KeyError, TypeError) as error:
                 logging.error("Telegram reminder failed: %s", error)
                 self.finish_response(500)
                 return
@@ -592,7 +600,10 @@ def main():
             return 0
         load_timetable(path)
         run(token, chat_id, zone, path)
-    except (TelegramError, sqlite3.Error, OSError, ValueError, KeyError, TypeError, ZoneInfoNotFoundError) as error:
+    except DATABASE_ERRORS:
+        logging.error("State database unavailable. Check DATABASE_URL or the local database storage.")
+        return 1
+    except (TelegramError, OSError, ValueError, KeyError, TypeError, ZoneInfoNotFoundError) as error:
         logging.error("%s", error)
         return 1
     except KeyboardInterrupt:

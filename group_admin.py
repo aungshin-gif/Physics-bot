@@ -3,60 +3,115 @@
 import secrets
 import sqlite3
 import time
+from contextlib import contextmanager
+
+try:
+    import psycopg
+    from psycopg.rows import dict_row
+except ImportError:
+    psycopg = None
 
 
-def open_state(path):
+DATABASE_ERRORS = (sqlite3.Error,) if psycopg is None else (sqlite3.Error, psycopg.Error)
+
+
+class State:
+    def __init__(self, connection, postgres=False):
+        self.connection = connection
+        self.postgres = postgres
+
+    def execute(self, query, parameters=()):
+        if self.postgres:
+            query = query.replace("?", "%s")
+        return self.connection.execute(query, parameters)
+
+    @contextmanager
+    def write(self):
+        if self.postgres:
+            with self.connection.transaction():
+                self.connection.execute("SET LOCAL lock_timeout = '20s'")
+                self.execute("SELECT pg_advisory_xact_lock(?)", (0x50485953,))
+                yield
+        else:
+            with self.connection:
+                self.connection.execute("BEGIN IMMEDIATE")
+                yield
+
+    def close(self):
+        self.connection.close()
+
+
+def open_state(path, database_url=""):
+    if database_url:
+        if psycopg is None:
+            raise ValueError("Install requirements.txt before using DATABASE_URL.")
+        db = psycopg.connect(
+            database_url, autocommit=True, connect_timeout=8, row_factory=dict_row,
+        )
+        try:
+            db.execute("SET search_path TO physics_bot, pg_catalog")
+        except psycopg.Error:
+            db.close()
+            raise
+        return State(db, postgres=True)
     db = sqlite3.connect(path, timeout=20)
     db.row_factory = sqlite3.Row
-    return db
+    return State(db)
 
 
 def init_state(db):
-    db.executescript("""
+    schema = """
         CREATE TABLE IF NOT EXISTS known_groups (
-            chat_id INTEGER PRIMARY KEY, title TEXT NOT NULL, active INTEGER NOT NULL
+            chat_id BIGINT PRIMARY KEY, title TEXT NOT NULL, active INTEGER NOT NULL
         );
         CREATE TABLE IF NOT EXISTS control (
-            id INTEGER PRIMARY KEY CHECK (id = 1), chat_id INTEGER, enabled INTEGER NOT NULL
+            id INTEGER PRIMARY KEY CHECK (id = 1), chat_id BIGINT, enabled INTEGER NOT NULL
         );
-        INSERT OR IGNORE INTO control VALUES (1, NULL, 1);
+        INSERT INTO control VALUES (1, NULL, 1) ON CONFLICT(id) DO NOTHING;
         CREATE TABLE IF NOT EXISTS reminders (
-            chat_id INTEGER, day TEXT, PRIMARY KEY (chat_id, day)
+            chat_id BIGINT, day TEXT, PRIMARY KEY (chat_id, day)
         );
         CREATE TABLE IF NOT EXISTS delivered_updates (
-            update_id INTEGER PRIMARY KEY, seen_at INTEGER NOT NULL
+            update_id BIGINT PRIMARY KEY, seen_at BIGINT NOT NULL
         );
         CREATE INDEX IF NOT EXISTS delivered_updates_age ON delivered_updates (seen_at);
         CREATE TABLE IF NOT EXISTS timetable_requests (
-            chat_id INTEGER NOT NULL, actor_id INTEGER NOT NULL, seen_at INTEGER NOT NULL
+            chat_id BIGINT NOT NULL, actor_id BIGINT NOT NULL, seen_at BIGINT NOT NULL
         );
         CREATE INDEX IF NOT EXISTS timetable_requests_age ON timetable_requests (seen_at);
         CREATE TABLE IF NOT EXISTS pending_bans (
-            nonce TEXT PRIMARY KEY, chat_id INTEGER NOT NULL, actor_id INTEGER NOT NULL,
-            target_id INTEGER NOT NULL, expires_at INTEGER NOT NULL
+            nonce TEXT PRIMARY KEY, chat_id BIGINT NOT NULL, actor_id BIGINT NOT NULL,
+            target_id BIGINT NOT NULL, expires_at BIGINT NOT NULL
         );
-    """)
+    """
+    with db.write():
+        if db.postgres:
+            db.execute("CREATE SCHEMA IF NOT EXISTS physics_bot")
+        for statement in schema.split(";"):
+            if statement.strip():
+                db.execute(statement)
 
 
 def accept_update(db, update_id):
     now = int(time.time())
-    with db:
+    with db.write():
         db.execute("DELETE FROM delivered_updates WHERE seen_at < ?", (now - 172800,))
         return db.execute(
-            "INSERT OR IGNORE INTO delivered_updates VALUES (?, ?)", (update_id, now)
+            "INSERT INTO delivered_updates VALUES (?, ?) ON CONFLICT(update_id) DO NOTHING", (update_id, now)
         ).rowcount == 1
 
 
 def allow_timetable_request(db, chat_id, actor_id):
     now = int(time.time())
-    with db:
+    with db.write():
         db.execute("DELETE FROM timetable_requests WHERE seen_at <= ?", (now - 60,))
-        group_count, actor_count = db.execute(
-            "SELECT COUNT(*), COUNT(CASE WHEN actor_id = ? AND seen_at > ? THEN 1 END) "
+        counts = db.execute(
+            "SELECT COUNT(*) AS group_count, "
+            "COUNT(CASE WHEN actor_id = ? AND seen_at > ? THEN 1 END) AS actor_count "
             "FROM timetable_requests WHERE chat_id = ?",
             (actor_id, now - 10, chat_id),
         ).fetchone()
-        if group_count >= 15 or actor_count >= 3:
+        if counts["group_count"] >= 15 or counts["actor_count"] >= 3:
             return False
         db.execute("INSERT INTO timetable_requests VALUES (?, ?, ?)", (chat_id, actor_id, now))
     return True
@@ -65,14 +120,14 @@ def allow_timetable_request(db, chat_id, actor_id):
 def remember_group(db, chat, active=True):
     if chat.get("type") not in {"group", "supergroup"}:
         return
-    with db:
+    with db.write():
         if not active:
             db.execute("UPDATE known_groups SET active = 0 WHERE chat_id = ?", (chat["id"],))
             return
         db.execute(
             "INSERT INTO known_groups VALUES (?, ?, ?) ON CONFLICT(chat_id) DO UPDATE "
             "SET title = excluded.title, active = excluded.active",
-            (chat["id"], chat["title"], active),
+            (chat["id"], chat["title"], int(active)),
         )
 
 
@@ -88,7 +143,8 @@ def admin_menu(db, api, admin_id, timetable_status=None):
     chosen = selection(db)
     status = "ဖွင့်ထားသည်" if chosen["enabled"] else "ရပ်ထားသည်"
     group = chosen["title"] or "မရွေးရသေးပါ"
-    text = f"⚙️ Physics Bot Admin\nGroup · {group}\nService · {status}"
+    storage = "PostgreSQL" if db.postgres else "SQLite"
+    text = f"⚙️ Physics Bot Admin\nGroup · {group}\nService · {status}\nStorage · {storage}"
     if timetable_status:
         text += f"\nTimetable · {timetable_status}"
     api(
@@ -107,7 +163,7 @@ def admin_menu(db, api, admin_id, timetable_status=None):
 
 def group_list(db, api, admin_id, query=""):
     groups = db.execute(
-        "SELECT chat_id, title FROM known_groups WHERE active = 1 ORDER BY title COLLATE NOCASE"
+        "SELECT chat_id, title FROM known_groups WHERE active = 1 ORDER BY LOWER(title)"
     )
     matches = [row for row in groups if query.casefold() in row["title"].casefold()]
     if not matches:
@@ -143,7 +199,7 @@ def moderation_allowed(api, chat_id, actor_id, bot_id, target_id):
 
 
 def confirm_ban(db, api, nonce, chat_id, actor_id, bot_id, callback_id):
-    with db:
+    with db.write():
         result = db.execute(
             "DELETE FROM pending_bans WHERE nonce = ? AND chat_id = ? AND actor_id = ? "
             "AND expires_at >= ? RETURNING target_id",
@@ -173,7 +229,7 @@ def admin_action(db, api, admin_id, action):
         if not group or not membership_is_admin(api, chat_id, admin_id):
             api("sendMessage", chat_id=admin_id, text="ဒီ group ကို ရွေးဖို့ group admin ဖြစ်ရပါမယ်။")
             return
-        with db:
+        with db.write():
             db.execute("UPDATE control SET chat_id = ? WHERE id = 1", (chat_id,))
         admin_menu(db, api, admin_id)
     elif action == "groups":
@@ -181,8 +237,8 @@ def admin_action(db, api, admin_id, action):
     elif action == "search":
         api("sendMessage", chat_id=admin_id, text="Group ရှာရန် /gps group-name လို့ ရိုက်ပါ။")
     elif action in {"stop", "resume"}:
-        with db:
-            db.execute("UPDATE control SET enabled = ? WHERE id = 1", (action == "resume",))
+        with db.write():
+            db.execute("UPDATE control SET enabled = ? WHERE id = 1", (int(action == "resume"),))
         admin_menu(db, api, admin_id)
     elif action in {"mute", "ban"}:
         command = "/mute 60" if action == "mute" else "/ban"
@@ -213,7 +269,7 @@ def moderate(db, api, chat, message, actor_id, bot_id, command, argument):
             return
         nonce = secrets.token_urlsafe(18)
         now = int(time.time())
-        with db:
+        with db.write():
             db.execute("DELETE FROM pending_bans WHERE expires_at < ?", (now,))
             db.execute(
                 "INSERT INTO pending_bans VALUES (?, ?, ?, ?, ?)",

@@ -19,7 +19,7 @@ Create a Python Web Service from `main`.
 | Render setting | Value |
 |---|---|
 | Root Directory | Leave blank |
-| Build Command | `python -m py_compile bot.py group_admin.py` |
+| Build Command | `pip install -r requirements.txt` |
 | Start Command | `python bot.py --webhook` |
 | Health Check Path | `/healthz` |
 | `TELEGRAM_BOT_TOKEN` | Your BotFather token |
@@ -27,9 +27,14 @@ Create a Python Web Service from `main`.
 | `REMINDER_SECRET` | A separate random secret shared with the Cron Job, for example from `openssl rand -hex 32`. |
 | `TELEGRAM_ADMIN_ID` | Your positive Telegram user ID. Send `/start` to the bot privately for setup instructions, or use `/whoami`. Set the value and redeploy to enable the admin menu. |
 | `TIMETABLE_PATH` | Optional override. The bot defaults to the repository's `timetable.json`. |
-| `BOT_STATE_PATH` | A writable file on the service's persistent disk, e.g. `/var/data/physics.sqlite3` with the disk mounted at `/var/data` |
+| `DATABASE_URL` | PostgreSQL connection URL. Use this on Render Free to keep the groups and settings across Web Service restarts. |
+| `BOT_STATE_PATH` | SQLite alternative on a persistent disk, e.g. `/var/data/physics.sqlite3` with a disk mounted at `/var/data`. |
 
-Render gets `timetable.json` with the Git repository. The private `/admin` menu reports whether the timetable file can be read. Render supplies `PORT` and `RENDER_EXTERNAL_URL`, which the bot uses to register its HTTPS webhook. Its SQLite database stores the discovered groups, selected group, service status, and sent reminders. On a plan with ephemeral storage, group selection and stop status can reset when the platform replaces the instance. Use persistent storage for durable settings.
+Render gets `timetable.json` with the Git repository and supplies `PORT` and `RENDER_EXTERNAL_URL`. The private `/admin` menu displays the storage type and timetable status.
+
+To keep group settings across deployments, create a PostgreSQL database and add its URL to the **Web Service** environment as `DATABASE_URL`. Use a direct connection or a session-mode pooler and enable TLS for an external database connection. The bot creates its tables in the private `physics_bot` schema at startup. The database role needs permission to create that schema. Group lists, the selected group, Stop/Resume state, sent reminders, and Telegram replay history all live in that database. Keep the connection URL in Render's environment settings.
+
+When moving from an erased or local SQLite database to PostgreSQL, send `/register@YourBotUsername` once in each existing group and select the target in `/admin` → **Group list**. Telegram provides membership updates and allows checking a known group by ID. The Bot API has no method to list every existing group a bot belongs to. Free Render PostgreSQL databases expire after 30 days, so select a database that meets your retention needs.
 
 For the 04:00 Myanmar reminder, create a **separate Render Cron Job** using the same repository and build command. Set the cron expression to `30 21 * * *` (UTC) and the run command to `python bot.py --trigger-reminder`. Set `BOT_SERVICE_URL` to the public HTTPS origin of the Web Service and put the same `REMINDER_SECRET` on both services. Remove any older `--send-once` cron configuration when switching to this setup. The Cron Job asks the Web Service to send the reminder using the selected group and service state. A free Web Service can take longer to answer while waking up.
 
@@ -41,6 +46,6 @@ For the 04:00 Myanmar reminder, create a **separate Render Cron Job** using the 
 - In the selected group, `/ask` opens the welcome message and the Today and Tomorrow buttons. These buttons post the corresponding timetable in the same group or topic.
 - Use the **Mute** or **Ban** keys for instructions. In the selected group, reply to the member's message with `/mute@YourBotUsername 60` or `/ban@YourBotUsername`. The same admin must tap **Confirm Ban** within 60 seconds to complete a ban. Mute requires a supergroup. The bot needs Telegram's **Restrict Members** admin permission. Telegram can remove a banned member's previous messages in a supergroup.
 
-The webhook ignores repeated Telegram update IDs for 48 hours. Timetable requests are limited to three per user per ten seconds and fifteen per group per minute. The SQLite file must persist across restarts for replay history and admin settings to persist.
+The webhook ignores repeated Telegram update IDs for 48 hours. Timetable requests are limited to three per user per ten seconds and fifteen per group per minute. Replay history and admin settings persist across restarts with PostgreSQL or a persistent SQLite disk.
 
 Keep your Telegram token and service secrets out of public commits. The repository timetable includes the class schedule and lecturer names.
