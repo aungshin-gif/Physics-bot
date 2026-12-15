@@ -190,6 +190,7 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     modes = parser.add_mutually_exclusive_group()
     modes.add_argument("--preview", metavar="YYYY-MM-DD", help="print a day's message locally")
+    modes.add_argument("--send-once", action="store_true", help="send today's timetable and exit")
     modes.add_argument("--list-groups", action="store_true", help="show group IDs from recent updates")
     modes.add_argument("--check-group", action="store_true", help="verify bot membership without posting")
     args = parser.parse_args()
@@ -224,6 +225,12 @@ def main():
             print(f"@{bot['username']} is connected to {chat['title']} ({status}).")
             return 0
         zone = ZoneInfo(os.getenv("BOT_TIMEZONE", "Asia/Yangon"))
+        if args.send_once:
+            day = datetime.now(zone).date()
+            payload = format_timetable(day, load_timetable(path))
+            telegram(token, "sendRichMessage", chat_id=chat_id, **payload)
+            logging.info("Sent timetable for %s.", day)
+            return 0
         load_timetable(path)
         run(token, chat_id, zone, path)
     except (TelegramError, sqlite3.Error, OSError, ValueError, KeyError, TypeError, ZoneInfoNotFoundError) as error:

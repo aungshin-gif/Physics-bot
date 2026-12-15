@@ -12,4 +12,8 @@ Telegram group reminder for the day's classes, sent as a native [Telegram Rich M
 
 The service attempts the daily send at 04:00 local time. If an attempt fails, it retries once per minute through 04:04. Keep its SQLite database on persistent writable storage. It records confirmed deliveries and suppresses repeat sends across restarts. Set `BOT_STATE_PATH` to choose another path. A lost connection before Telegram's response can leave the delivery status uncertain.
 
+## Render Cron Job
+
+Use the Python runtime for the repository. Leave the root directory blank, set the build command to `python -m py_compile bot.py`, and set the run command to `python bot.py --send-once`. Schedule `30 21 * * *` for 04:00 in Myanmar, since Render cron schedules use UTC. Set `TELEGRAM_BOT_TOKEN` and `TELEGRAM_CHAT_ID` as above. Add the real timetable as a Render Secret File named `timetable.json` and set `TIMETABLE_PATH=/etc/secrets/timetable.json`. Each run sends the day's reminder and exits. A manual run also sends to the configured group.
+
 Keep your Telegram token and the real timetable out of public commits. The example uses fictional class information.
