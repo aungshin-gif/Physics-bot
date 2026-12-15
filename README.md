@@ -50,3 +50,7 @@ For the 04:00 Myanmar reminder, create a **separate Render Cron Job** using the 
 The webhook ignores repeated Telegram update IDs for 48 hours. Timetable and weather requests share limits of five per user per ten seconds and fifteen per group per minute. Replay history and admin settings persist across restarts with PostgreSQL or a persistent SQLite disk.
 
 Keep your Telegram token and service secrets out of public commits. The repository timetable includes the class schedule and lecturer names.
+
+## Weather data
+
+Weather forecast data comes from [Open-Meteo](https://open-meteo.com/) under [CC BY 4.0](https://creativecommons.org/licenses/by/4.0/). The bot rounds temperatures, translates weather codes into Burmese, and shows selected hourly and daily values.

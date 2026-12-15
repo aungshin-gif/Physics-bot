@@ -8,7 +8,6 @@ from urllib.request import urlopen
 from zoneinfo import ZoneInfo
 
 MAUBIN_TIMEZONE = ZoneInfo("Asia/Yangon")
-OPEN_METEO_URL = "https://open-meteo.com/"
 FORECAST_URL = "https://api.open-meteo.com/v1/forecast?" + urlencode({
     "latitude": 16.73148,
     "longitude": 95.65441,

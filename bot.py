@@ -23,7 +23,7 @@ from group_admin import (
     DATABASE_ERRORS, accept_update, admin_action, admin_menu, allow_timetable_request, confirm_ban,
     group_list, init_state, membership_is_admin, moderate, open_state, remember_group, selection,
 )
-from weather import OPEN_METEO_URL, WeatherUnavailable, weather_summary
+from weather import WeatherUnavailable, weather_summary
 
 WEEKDAYS = ("mon", "tue", "wed", "thu", "fri", "sat", "sun")
 DAY_NAMES = ("တနင်္လာ", "အင်္ဂါ", "ဗုဒ္ဓဟူး", "ကြာသပတေး", "သောကြာ", "စနေ", "တနင်္ဂနွေ")
@@ -53,11 +53,15 @@ def view_keyboard():
 
 
 def weather_payload():
+    title = {
+        "type": "url",
+        "text": "🌦 မအူပင်တက္ကသိုလ်အနီး မိုးလေဝသ",
+        "url": "https://github.com/aungshin-gif/Physics-bot#weather-data",
+    }
     return {
         "rich_message": {"blocks": [
-            {"type": "heading", "size": 3, "text": "🌦 မအူပင်တက္ကသိုလ်အနီး မိုးလေဝသ"},
+            {"type": "heading", "size": 3, "text": title},
             {"type": "paragraph", "text": weather_summary()},
-            {"type": "paragraph", "text": {"type": "url", "text": "Open-Meteo", "url": OPEN_METEO_URL}},
         ], "skip_entity_detection": True},
         "reply_markup": view_keyboard(),
     }
