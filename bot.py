@@ -1,15 +1,18 @@
 """Send the day's timetable to a Telegram group."""
 
 import argparse
+import hmac
 import json
 import logging
 import os
 import re
 import sqlite3
 import time
-from datetime import datetime
+from datetime import datetime, timedelta
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from urllib.error import HTTPError, URLError
+from urllib.parse import urlsplit
 from urllib.request import Request, urlopen
 from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
@@ -17,6 +20,14 @@ WEEKDAYS = ("mon", "tue", "wed", "thu", "fri", "sat", "sun")
 DAY_NAMES = ("တနင်္လာ", "အင်္ဂါ", "ဗုဒ္ဓဟူး", "ကြာသပတေး", "သောကြာ", "စနေ", "တနင်္ဂနွေ")
 SEND_HOUR = 4
 RETRY_WINDOW_MINUTES = 5
+TIMETABLE_DAYS = {"timetable:today": 0, "timetable:tomorrow": 1}
+
+
+def timetable_keyboard():
+    return {"inline_keyboard": [[
+        {"text": "📅 Today", "style": "success", "callback_data": "timetable:today"},
+        {"text": "🗓 Tomorrow", "style": "primary", "callback_data": "timetable:tomorrow"},
+    ]]}
 
 
 class TelegramError(Exception):
@@ -80,7 +91,10 @@ def format_timetable(day, timetable):
         {"type": "heading", "size": 3, "text": heading},
         {"type": "paragraph", "text": summary},
     ]
-    payload = {"rich_message": {"blocks": blocks, "skip_entity_detection": True}}
+    payload = {
+        "rich_message": {"blocks": blocks, "skip_entity_detection": True},
+        "reply_markup": timetable_keyboard(),
+    }
     if not classes:
         blocks.append({"type": "paragraph", "text": "ဒီနေ့ အတန်းမရှိပါ။"})
         return payload
@@ -120,7 +134,7 @@ def format_timetable(day, timetable):
         if 1 <= len(text) <= 256:
             buttons.append({"text": label, "style": style, "copy_text": {"text": text}})
     if buttons:
-        payload["reply_markup"] = {"inline_keyboard": [buttons]}
+        payload["reply_markup"]["inline_keyboard"].append(buttons)
     return payload
 
 
@@ -186,11 +200,106 @@ def list_groups(token):
         print("No recent groups found. Add the bot or send /start@YourBotUsername in the group.")
 
 
+def handle_update(update, token, chat_id, username, zone, timetable_path):
+    callback = update.get("callback_query")
+    message = callback.get("message", {}) if callback else update.get("message", {})
+    if message.get("chat", {}).get("id") != chat_id:
+        return
+    destination = {"chat_id": chat_id}
+    if message.get("is_topic_message") and message.get("message_thread_id"):
+        destination["message_thread_id"] = message["message_thread_id"]
+
+    today = datetime.now(zone).date()
+    if callback:
+        days_ahead = TIMETABLE_DAYS.get(callback.get("data"))
+        if days_ahead is None:
+            return
+        day = today + timedelta(days=days_ahead)
+        payload = format_timetable(day, load_timetable(timetable_path))
+        telegram(token, "sendRichMessage", **destination, **payload)
+        try:
+            telegram(token, "answerCallbackQuery", callback_query_id=callback["id"])
+        except TelegramError as error:
+            logging.warning("%s", error)
+        return
+
+    words = message.get("text", "").split(maxsplit=1)
+    if not words or words[0].lower() not in {"/ask", f"/ask@{username.lower()}"}:
+        return
+    weekday = DAY_NAMES[today.weekday()]
+    welcome = (
+        "👋 Welcome to Physics SEM 3 Bot.\n\n"
+        f"📅 Today · {weekday}နေ့ {today:%d-%m-%Y}\n"
+        "အောက်က ခလုတ်တွေနဲ့ ဒီနေ့ သို့မဟုတ် မနက်ဖြန် အတန်းဇယားကို ကြည့်နိုင်ပါတယ်။\n"
+        "ဘာသာရပ်၊ ဆရာ/ဆရာမ၊ Lecture အချိန်နဲ့ Practical အကြိမ်ရေကို ဇယားမှာ ပြထားပါတယ်။"
+    )
+    telegram(token, "sendMessage", **destination, text=welcome, reply_markup=timetable_keyboard())
+
+
+def serve_webhook(token, chat_id, zone, timetable_path):
+    secret = os.getenv("TELEGRAM_WEBHOOK_SECRET", "")
+    if not re.fullmatch(r"[A-Za-z0-9_-]{16,256}", secret):
+        raise ValueError("Set TELEGRAM_WEBHOOK_SECRET to a random 16–256 character value (A–Z, a–z, 0–9, _ or -).")
+    origin = urlsplit(os.getenv("RENDER_EXTERNAL_URL", ""))
+    if origin.scheme != "https" or not origin.hostname or origin.username or origin.path not in {"", "/"} or origin.query or origin.fragment:
+        raise ValueError("Set RENDER_EXTERNAL_URL to the public HTTPS origin of the Web Service.")
+    port = int(os.getenv("PORT", "10000"))
+    username = telegram(token, "getMe")["username"]
+
+    class Handler(BaseHTTPRequestHandler):
+        def finish_response(self, status):
+            self.send_response(status)
+            self.send_header("Content-Length", "0")
+            self.end_headers()
+
+        def do_GET(self):
+            self.finish_response(200 if self.path == "/healthz" else 404)
+
+        def do_POST(self):
+            if self.path != "/telegram":
+                self.finish_response(404)
+                return
+            supplied = self.headers.get("X-Telegram-Bot-Api-Secret-Token", "").encode()
+            if not hmac.compare_digest(supplied, secret.encode()):
+                self.finish_response(403)
+                return
+            try:
+                length = int(self.headers.get("Content-Length", "0"))
+                if not 0 < length <= 1_000_000:
+                    raise ValueError("Invalid update length.")
+                self.connection.settimeout(15)
+                update = json.loads(self.rfile.read(length))
+                if not isinstance(update, dict):
+                    raise ValueError("Expected a Telegram update object.")
+            except (OSError, ValueError):
+                self.finish_response(400)
+                return
+            try:
+                handle_update(update, token, chat_id, username, zone, timetable_path)
+            except (TelegramError, OSError, ValueError, KeyError, TypeError) as error:
+                logging.error("Telegram update failed: %s", error)
+                self.finish_response(500)
+                return
+            self.finish_response(200)
+
+    with ThreadingHTTPServer(("0.0.0.0", port), Handler) as server:
+        telegram(
+            token,
+            "setWebhook",
+            url=f"https://{origin.netloc}/telegram",
+            secret_token=secret,
+            allowed_updates=["message", "callback_query"],
+        )
+        logging.info("Listening for Telegram updates on port %s.", port)
+        server.serve_forever()
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     modes = parser.add_mutually_exclusive_group()
     modes.add_argument("--preview", metavar="YYYY-MM-DD", help="print a day's message locally")
     modes.add_argument("--send-once", action="store_true", help="send today's timetable and exit")
+    modes.add_argument("--webhook", action="store_true", help="serve Telegram commands and button presses")
     modes.add_argument("--list-groups", action="store_true", help="show group IDs from recent updates")
     modes.add_argument("--check-group", action="store_true", help="verify bot membership without posting")
     args = parser.parse_args()
@@ -232,7 +341,10 @@ def main():
             logging.info("Sent timetable for %s.", day)
             return 0
         load_timetable(path)
-        run(token, chat_id, zone, path)
+        if args.webhook:
+            serve_webhook(token, chat_id, zone, path)
+        else:
+            run(token, chat_id, zone, path)
     except (TelegramError, sqlite3.Error, OSError, ValueError, KeyError, TypeError, ZoneInfoNotFoundError) as error:
         logging.error("%s", error)
         return 1

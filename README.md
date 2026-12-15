@@ -16,4 +16,21 @@ The service attempts the daily send at 04:00 local time. If an attempt fails, it
 
 Use the Python runtime for the repository. Leave the root directory blank, set the build command to `python -m py_compile bot.py`, and set the run command to `python bot.py --send-once`. Schedule `30 21 * * *` for 04:00 in Myanmar, since Render cron schedules use UTC. Set `TELEGRAM_BOT_TOKEN` and `TELEGRAM_CHAT_ID` as above. Add the real timetable as a Render Secret File named `timetable.json` and set `TIMETABLE_PATH=/etc/secrets/timetable.json`. Each run sends the day's reminder and exits. A manual run also sends to the configured group.
 
+## Render Web Service for Telegram interactions
+
+Run `python3 bot.py --list-groups` before deploying the webhook if you still need the group ID. Telegram provides updates to either the registered webhook or the polling API.
+
+| Render setting | Value |
+|---|---|
+| Runtime | Python 3 |
+| Branch | `main` |
+| Root Directory | Leave blank |
+| Build Command | `python -m py_compile bot.py` |
+| Start Command | `python bot.py --webhook` |
+| Health Check Path | `/healthz` |
+
+Give the Web Service the same bot token, group ID, and private timetable as the Cron Job. Add `TELEGRAM_WEBHOOK_SECRET` to the Web Service. Generate a random value, for example with `openssl rand -hex 32`. Render supplies `PORT` and `RENDER_EXTERNAL_URL`. The bot registers its HTTPS webhook on startup.
+
+Send `/ask` or `/ask@YourBotUsername` in the configured group to show the welcome message, the local date, and the Today and Tomorrow buttons. Either button posts the corresponding timetable in the same chat or forum topic. The Web Service handles commands and button presses. Keep the Cron Job for the 04:00 reminder. A free Web Service can sleep when idle, so the first response after idle time can be delayed.
+
 Keep your Telegram token and the real timetable out of public commits. The example uses fictional class information.
