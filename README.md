@@ -26,10 +26,10 @@ Create a Python Web Service from `main`.
 | `TELEGRAM_WEBHOOK_SECRET` | Optional. The service generates a secret at startup if this is absent or invalid. |
 | `REMINDER_SECRET` | A separate random secret shared with the Cron Job, for example from `openssl rand -hex 32`. |
 | `TELEGRAM_ADMIN_ID` | Your positive Telegram user ID. Send `/start` to the bot privately for setup instructions, or use `/whoami`. Set the value and redeploy to enable the admin menu. |
-| `TIMETABLE_PATH` | `/etc/secrets/timetable.json` when using a Render Secret File |
+| `TIMETABLE_PATH` | Optional. Render defaults to the Secret File named `timetable.json`. |
 | `BOT_STATE_PATH` | A writable file on the service's persistent disk, e.g. `/var/data/physics.sqlite3` with the disk mounted at `/var/data` |
 
-Upload the real timetable as a Render Secret File named `timetable.json`. Render supplies `PORT` and `RENDER_EXTERNAL_URL`, which the bot uses to register its HTTPS webhook. Its SQLite database stores the discovered groups, selected group, service status, and sent reminders. On a plan with ephemeral storage, group selection and stop status can reset when the platform replaces the instance. Use persistent storage for durable settings.
+Upload the real timetable under **Environment → Secret Files** as `timetable.json`. The private `/admin` menu reports whether the timetable file can be read. Render supplies `PORT` and `RENDER_EXTERNAL_URL`, which the bot uses to register its HTTPS webhook. Its SQLite database stores the discovered groups, selected group, service status, and sent reminders. On a plan with ephemeral storage, group selection and stop status can reset when the platform replaces the instance. Use persistent storage for durable settings.
 
 For the 04:00 Myanmar reminder, create a **separate Render Cron Job** using the same repository and build command. Set the cron expression to `30 21 * * *` (UTC) and the run command to `python bot.py --trigger-reminder`. Set `BOT_SERVICE_URL` to the public HTTPS origin of the Web Service and put the same `REMINDER_SECRET` on both services. Remove any older `--send-once` cron configuration when switching to this setup. The Cron Job asks the Web Service to send the reminder using the selected group and service state. A free Web Service can take longer to answer while waking up.
 

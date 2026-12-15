@@ -84,13 +84,16 @@ def selection(db):
     ).fetchone()
 
 
-def admin_menu(db, api, admin_id):
+def admin_menu(db, api, admin_id, timetable_status=None):
     chosen = selection(db)
     status = "ဖွင့်ထားသည်" if chosen["enabled"] else "ရပ်ထားသည်"
     group = chosen["title"] or "မရွေးရသေးပါ"
+    text = f"⚙️ Physics Bot Admin\nGroup · {group}\nService · {status}"
+    if timetable_status:
+        text += f"\nTimetable · {timetable_status}"
     api(
         "sendMessage", chat_id=admin_id,
-        text=f"⚙️ Physics Bot Admin\nGroup · {group}\nService · {status}",
+        text=text,
         reply_markup={"inline_keyboard": [
             [{"text": "📋 Group list", "callback_data": "admin:groups", "style": "primary"},
              {"text": "🔎 Search groups", "callback_data": "admin:search", "style": "primary"}],

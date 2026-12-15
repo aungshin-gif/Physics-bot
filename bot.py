@@ -43,6 +43,10 @@ class TelegramError(Exception):
     pass
 
 
+class TimetableError(ValueError):
+    pass
+
+
 class NoRedirect(HTTPRedirectHandler):
     def redirect_request(self, req, fp, code, msg, headers, newurl):
         return None
@@ -178,6 +182,25 @@ def format_timetable(day, timetable):
     return payload
 
 
+def timetable_path_from_environment():
+    if configured := os.getenv("TIMETABLE_PATH"):
+        return Path(configured)
+    local_path = Path("timetable.json")
+    render_path = Path("/etc/secrets/timetable.json")
+    if os.getenv("RENDER_EXTERNAL_URL") and (render_path.is_file() or not local_path.is_file()):
+        return render_path
+    return local_path
+
+
+def timetable_payload(day, path):
+    try:
+        return format_timetable(day, load_timetable(path))
+    except FileNotFoundError:
+        raise TimetableError("Timetable file missing. Add timetable.json in Render → Environment → Secret Files.") from None
+    except (OSError, ValueError, TypeError, KeyError, AttributeError):
+        raise TimetableError("Timetable file could not be read. Check the JSON and its timetable fields.") from None
+
+
 def print_preview(payload):
     for block in payload["rich_message"]["blocks"]:
         if block["type"] == "table":
@@ -223,7 +246,7 @@ def run(token, chat_id, zone, timetable_path):
             if now.hour == SEND_HOUR and now.minute < RETRY_WINDOW_MINUTES and minute != attempted_minute:
                 attempted_minute = minute
                 try:
-                    message = format_timetable(now.date(), load_timetable(timetable_path))
+                    message = timetable_payload(now.date(), timetable_path)
                     if send_daily(state, token, chat_id, now.date(), message):
                         logging.info("Sent timetable for %s.", now.date())
                 except (TelegramError, sqlite3.Error, OSError, ValueError, KeyError, TypeError) as error:
@@ -300,7 +323,12 @@ def handle_update(update, token, bot, admin_id, zone, timetable_path, db):
                 api("answerCallbackQuery", callback_query_id=callback["id"])
                 admin_action(db, api, admin_id, action.removeprefix("admin:"))
         elif command in {"/admin", "/start"}:
-            admin_menu(db, api, admin_id)
+            try:
+                timetable_payload(datetime.now(zone).date(), timetable_path)
+                timetable_status = "✅ ဖိုင်ဖတ်လို့ရပါတယ်။"
+            except TimetableError as error:
+                timetable_status = str(error)
+            admin_menu(db, api, admin_id, timetable_status)
         elif command in {"/gps", "/groups"}:
             group_list(db, api, admin_id, argument)
         return
@@ -337,7 +365,15 @@ def handle_update(update, token, bot, admin_id, zone, timetable_path, db):
         if days_ahead is None or not allow_timetable_request(db, chat_id, actor):
             return
         day = today + timedelta(days=days_ahead)
-        payload = format_timetable(day, load_timetable(timetable_path))
+        try:
+            payload = timetable_payload(day, timetable_path)
+        except TimetableError as error:
+            logging.warning("%s", error)
+            api(
+                "answerCallbackQuery", callback_query_id=callback["id"], show_alert=True,
+                text="အတန်းဇယားဖိုင်ကို ဖတ်လို့မရသေးပါ။ Group admin ကို အသိပေးပါ။",
+            )
+            return
         telegram(token, "sendRichMessage", **destination, **payload)
         try:
             telegram(token, "answerCallbackQuery", callback_query_id=callback["id"])
@@ -477,7 +513,7 @@ def serve_webhook(token, zone, timetable_path):
                     current = selection(db)
                     if admin_id and current["enabled"] and current["chat_id"] is not None:
                         day = datetime.now(zone).date()
-                        payload = format_timetable(day, load_timetable(timetable_path))
+                        payload = timetable_payload(day, timetable_path)
                         if send_daily(db, token, None, day, payload):
                             logging.info("Sent timetable for %s.", day)
             except (TelegramError, sqlite3.Error, OSError, ValueError, KeyError, TypeError) as error:
@@ -510,12 +546,12 @@ def main():
     modes.add_argument("--check-group", action="store_true", help="verify bot membership without posting")
     args = parser.parse_args()
     logging.basicConfig(level=logging.INFO, format="%(levelname)s %(message)s")
-    path = Path(os.getenv("TIMETABLE_PATH", "timetable.json"))
+    path = timetable_path_from_environment()
 
     try:
         if args.preview:
             day = datetime.strptime(args.preview, "%Y-%m-%d").date()
-            print_preview(format_timetable(day, load_timetable(path)))
+            print_preview(timetable_payload(day, path))
             return 0
         if args.trigger_reminder:
             trigger_reminder()
@@ -548,7 +584,7 @@ def main():
             return 0
         if args.send_once:
             day = datetime.now(zone).date()
-            payload = format_timetable(day, load_timetable(path))
+            payload = timetable_payload(day, path)
             telegram(token, "sendRichMessage", chat_id=chat_id, **payload)
             logging.info("Sent timetable for %s.", day)
             return 0
