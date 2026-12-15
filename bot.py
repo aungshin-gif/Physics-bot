@@ -8,13 +8,20 @@ import os
 import re
 import sqlite3
 import time
+from contextlib import closing
 from datetime import datetime, timedelta
+from functools import partial
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from urllib.error import HTTPError, URLError
 from urllib.parse import urlsplit
 from urllib.request import Request, urlopen
 from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
+
+from group_admin import (
+    admin_action, admin_menu, group_list, init_state, membership_is_admin,
+    moderate, open_state, remember_group, selection,
+)
 
 WEEKDAYS = ("mon", "tue", "wed", "thu", "fri", "sat", "sun")
 DAY_NAMES = ("တနင်္လာ", "အင်္ဂါ", "ဗုဒ္ဓဟူး", "ကြာသပတေး", "သောကြာ", "စနေ", "တနင်္ဂနွေ")
@@ -154,6 +161,11 @@ def send_daily(connection, token, chat_id, day, message):
     # The write lock keeps two runners sharing this database from sending together.
     with connection:
         connection.execute("BEGIN IMMEDIATE")
+        if chat_id is None:
+            current = selection(connection)
+            if not current["enabled"] or current["chat_id"] is None:
+                return False
+            chat_id = current["chat_id"]
         already_sent = connection.execute(
             "SELECT 1 FROM reminders WHERE chat_id = ? AND day = ?", (chat_id, date_key)
         ).fetchone()
@@ -200,10 +212,61 @@ def list_groups(token):
         print("No recent groups found. Add the bot or send /start@YourBotUsername in the group.")
 
 
-def handle_update(update, token, chat_id, username, zone, timetable_path):
+def handle_update(update, token, bot, admin_id, zone, timetable_path, db):
+    api = partial(telegram, token)
+    if member_update := update.get("my_chat_member"):
+        new_member = member_update["new_chat_member"]
+        active = new_member["status"] in {"member", "administrator"} or (
+            new_member["status"] == "restricted" and new_member.get("is_member")
+        )
+        remember_group(db, member_update["chat"], active)
+        return
+
     callback = update.get("callback_query")
     message = callback.get("message", {}) if callback else update.get("message", {})
-    if message.get("chat", {}).get("id") != chat_id:
+    chat = message.get("chat", {})
+    chat_id = chat.get("id")
+    actor = (callback or message).get("from", {}).get("id")
+    text = message.get("text", "").split(maxsplit=1)
+    command, _, username = text[0].lower().partition("@") if text else ("", "", "")
+    if not callback and username and username != bot["username"].lower():
+        return
+    argument = text[1].strip() if len(text) > 1 else ""
+
+    if chat.get("type") == "private":
+        if not callback and command == "/whoami" and actor == chat_id:
+            api("sendMessage", chat_id=chat_id, text=f"Telegram user ID · {actor}")
+            return
+        if actor != admin_id or chat_id != admin_id:
+            return
+        if callback:
+            action = callback.get("data", "")
+            if action.startswith("admin:"):
+                api("answerCallbackQuery", callback_query_id=callback["id"])
+                admin_action(db, api, admin_id, action.removeprefix("admin:"))
+        elif command in {"/admin", "/start"}:
+            admin_menu(db, api, admin_id)
+        elif command in {"/gps", "/groups"}:
+            group_list(db, api, admin_id, argument)
+        return
+
+    if not admin_id or chat.get("type") not in {"group", "supergroup"}:
+        return
+    if not callback and command == "/register" and actor == admin_id:
+        if membership_is_admin(api, chat_id, admin_id):
+            remember_group(db, chat)
+            logging.info("A group was registered by the bot admin.")
+        return
+
+    current = selection(db)
+    if chat_id != current["chat_id"]:
+        return
+    if not callback and actor == admin_id and command in {"/mute", "/ban"}:
+        moderate(api, chat, message, admin_id, bot["id"], command, argument)
+        return
+    if not current["enabled"]:
+        if callback and callback.get("data") in TIMETABLE_DAYS:
+            api("answerCallbackQuery", callback_query_id=callback["id"], text="Timetable service ရပ်ထားပါတယ်။")
         return
     destination = {"chat_id": chat_id}
     if message.get("is_topic_message") and message.get("message_thread_id"):
@@ -223,8 +286,7 @@ def handle_update(update, token, chat_id, username, zone, timetable_path):
             logging.warning("%s", error)
         return
 
-    words = message.get("text", "").split(maxsplit=1)
-    if not words or words[0].lower() not in {"/ask", f"/ask@{username.lower()}"}:
+    if command != "/ask":
         return
     weekday = DAY_NAMES[today.weekday()]
     welcome = (
@@ -236,15 +298,43 @@ def handle_update(update, token, chat_id, username, zone, timetable_path):
     telegram(token, "sendMessage", **destination, text=welcome, reply_markup=timetable_keyboard())
 
 
-def serve_webhook(token, chat_id, zone, timetable_path):
+def webhook_secret():
     secret = os.getenv("TELEGRAM_WEBHOOK_SECRET", "")
     if not re.fullmatch(r"[A-Za-z0-9_-]{16,256}", secret):
         raise ValueError("Set TELEGRAM_WEBHOOK_SECRET to a random 16–256 character value (A–Z, a–z, 0–9, _ or -).")
-    origin = urlsplit(os.getenv("RENDER_EXTERNAL_URL", ""))
+    return secret
+
+
+def service_origin(variable):
+    origin = urlsplit(os.getenv(variable, ""))
     if origin.scheme != "https" or not origin.hostname or origin.username or origin.path not in {"", "/"} or origin.query or origin.fragment:
-        raise ValueError("Set RENDER_EXTERNAL_URL to the public HTTPS origin of the Web Service.")
+        raise ValueError(f"Set {variable} to the public HTTPS origin of the Web Service.")
+    return f"https://{origin.netloc}"
+
+
+def trigger_reminder():
+    request = Request(
+        f"{service_origin('BOT_SERVICE_URL')}/remind",
+        data=b"",
+        headers={"Authorization": f"Bearer {webhook_secret()}"},
+    )
+    with urlopen(request, timeout=120):
+        logging.info("Reminder request completed.")
+
+
+def serve_webhook(token, zone, timetable_path):
+    secret = webhook_secret()
+    origin = service_origin("RENDER_EXTERNAL_URL")
+    admin_id = int(os.getenv("TELEGRAM_ADMIN_ID", "0"))
+    if admin_id < 0:
+        raise ValueError("Set TELEGRAM_ADMIN_ID to the positive Telegram user ID of the bot admin.")
+    if not admin_id:
+        logging.info("Admin setup pending. Message the bot /whoami to find your Telegram user ID.")
     port = int(os.getenv("PORT", "10000"))
-    username = telegram(token, "getMe")["username"]
+    bot = telegram(token, "getMe")
+    state_path = os.getenv("BOT_STATE_PATH", "reminders.sqlite3")
+    with closing(open_state(state_path)) as db:
+        init_state(db)
 
     class Handler(BaseHTTPRequestHandler):
         def finish_response(self, status):
@@ -256,6 +346,9 @@ def serve_webhook(token, chat_id, zone, timetable_path):
             self.finish_response(200 if self.path == "/healthz" else 404)
 
         def do_POST(self):
+            if self.path == "/remind":
+                self.remind()
+                return
             if self.path != "/telegram":
                 self.finish_response(404)
                 return
@@ -275,9 +368,29 @@ def serve_webhook(token, chat_id, zone, timetable_path):
                 self.finish_response(400)
                 return
             try:
-                handle_update(update, token, chat_id, username, zone, timetable_path)
-            except (TelegramError, OSError, ValueError, KeyError, TypeError) as error:
+                with closing(open_state(state_path)) as db:
+                    handle_update(update, token, bot, admin_id, zone, timetable_path, db)
+            except (TelegramError, sqlite3.Error, OSError, ValueError, KeyError, TypeError) as error:
                 logging.error("Telegram update failed: %s", error)
+                self.finish_response(500)
+                return
+            self.finish_response(200)
+
+        def remind(self):
+            supplied = self.headers.get("Authorization", "").encode()
+            if not hmac.compare_digest(supplied, f"Bearer {secret}".encode()):
+                self.finish_response(403)
+                return
+            try:
+                with closing(open_state(state_path)) as db:
+                    current = selection(db)
+                    if admin_id and current["enabled"] and current["chat_id"] is not None:
+                        day = datetime.now(zone).date()
+                        payload = format_timetable(day, load_timetable(timetable_path))
+                        if send_daily(db, token, None, day, payload):
+                            logging.info("Sent timetable for %s.", day)
+            except (TelegramError, sqlite3.Error, OSError, ValueError, KeyError, TypeError) as error:
+                logging.error("Telegram reminder failed: %s", error)
                 self.finish_response(500)
                 return
             self.finish_response(200)
@@ -286,9 +399,9 @@ def serve_webhook(token, chat_id, zone, timetable_path):
         telegram(
             token,
             "setWebhook",
-            url=f"https://{origin.netloc}/telegram",
+            url=f"{origin}/telegram",
             secret_token=secret,
-            allowed_updates=["message", "callback_query"],
+            allowed_updates=["message", "callback_query", "my_chat_member"],
         )
         logging.info("Listening for Telegram updates on port %s.", port)
         server.serve_forever()
@@ -300,6 +413,7 @@ def main():
     modes.add_argument("--preview", metavar="YYYY-MM-DD", help="print a day's message locally")
     modes.add_argument("--send-once", action="store_true", help="send today's timetable and exit")
     modes.add_argument("--webhook", action="store_true", help="serve Telegram commands and button presses")
+    modes.add_argument("--trigger-reminder", action="store_true", help="run the Web Service's scheduled reminder")
     modes.add_argument("--list-groups", action="store_true", help="show group IDs from recent updates")
     modes.add_argument("--check-group", action="store_true", help="verify bot membership without posting")
     args = parser.parse_args()
@@ -311,11 +425,18 @@ def main():
             day = datetime.strptime(args.preview, "%Y-%m-%d").date()
             print_preview(format_timetable(day, load_timetable(path)))
             return 0
+        if args.trigger_reminder:
+            trigger_reminder()
+            return 0
         token = os.environ.get("TELEGRAM_BOT_TOKEN", "").strip()
         if not re.fullmatch(r"[0-9]+:[A-Za-z0-9_-]+", token):
             raise ValueError("Set TELEGRAM_BOT_TOKEN to the token from BotFather.")
         if args.list_groups:
             list_groups(token)
+            return 0
+        zone = ZoneInfo(os.getenv("BOT_TIMEZONE", "Asia/Yangon"))
+        if args.webhook:
+            serve_webhook(token, zone, path)
             return 0
         chat_id = int(os.environ.get("TELEGRAM_CHAT_ID", "0"))
         if chat_id >= 0:
@@ -333,7 +454,6 @@ def main():
                 raise ValueError("This group restricts ordinary members from sending messages.")
             print(f"@{bot['username']} is connected to {chat['title']} ({status}).")
             return 0
-        zone = ZoneInfo(os.getenv("BOT_TIMEZONE", "Asia/Yangon"))
         if args.send_once:
             day = datetime.now(zone).date()
             payload = format_timetable(day, load_timetable(path))
@@ -341,10 +461,7 @@ def main():
             logging.info("Sent timetable for %s.", day)
             return 0
         load_timetable(path)
-        if args.webhook:
-            serve_webhook(token, chat_id, zone, path)
-        else:
-            run(token, chat_id, zone, path)
+        run(token, chat_id, zone, path)
     except (TelegramError, sqlite3.Error, OSError, ValueError, KeyError, TypeError, ZoneInfoNotFoundError) as error:
         logging.error("%s", error)
         return 1

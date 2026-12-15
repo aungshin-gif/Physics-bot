@@ -12,25 +12,32 @@ Telegram group reminder for the day's classes, sent as a native [Telegram Rich M
 
 The service attempts the daily send at 04:00 local time. If an attempt fails, it retries once per minute through 04:04. Keep its SQLite database on persistent writable storage. It records confirmed deliveries and suppresses repeat sends across restarts. Set `BOT_STATE_PATH` to choose another path. A lost connection before Telegram's response can leave the delivery status uncertain.
 
-## Render Cron Job
+## Deploy on Render
 
-Use the Python runtime for the repository. Leave the root directory blank, set the build command to `python -m py_compile bot.py`, and set the run command to `python bot.py --send-once`. Schedule `30 21 * * *` for 04:00 in Myanmar, since Render cron schedules use UTC. Set `TELEGRAM_BOT_TOKEN` and `TELEGRAM_CHAT_ID` as above. Add the real timetable as a Render Secret File named `timetable.json` and set `TIMETABLE_PATH=/etc/secrets/timetable.json`. Each run sends the day's reminder and exits. A manual run also sends to the configured group.
-
-## Render Web Service for Telegram interactions
-
-Run `python3 bot.py --list-groups` before deploying the webhook if you still need the group ID. Telegram provides updates to either the registered webhook or the polling API.
+Create a Python Web Service from `main`.
 
 | Render setting | Value |
 |---|---|
-| Runtime | Python 3 |
-| Branch | `main` |
 | Root Directory | Leave blank |
-| Build Command | `python -m py_compile bot.py` |
+| Build Command | `python -m py_compile bot.py group_admin.py` |
 | Start Command | `python bot.py --webhook` |
 | Health Check Path | `/healthz` |
+| `TELEGRAM_BOT_TOKEN` | Your BotFather token |
+| `TELEGRAM_WEBHOOK_SECRET` | A random secret, for example from `openssl rand -hex 32` |
+| `TELEGRAM_ADMIN_ID` | Your positive Telegram user ID. Get it by sending `/whoami` to the bot privately, then set this value and redeploy. |
+| `TIMETABLE_PATH` | `/etc/secrets/timetable.json` when using a Render Secret File |
+| `BOT_STATE_PATH` | A writable file on the service's persistent disk, e.g. `/var/data/physics.sqlite3` with the disk mounted at `/var/data` |
 
-Give the Web Service the same bot token, group ID, and private timetable as the Cron Job. Add `TELEGRAM_WEBHOOK_SECRET` to the Web Service. Generate a random value, for example with `openssl rand -hex 32`. Render supplies `PORT` and `RENDER_EXTERNAL_URL`. The bot registers its HTTPS webhook on startup.
+Upload the real timetable as a Render Secret File named `timetable.json`. Render supplies `PORT` and `RENDER_EXTERNAL_URL`, which the bot uses to register its HTTPS webhook. Its SQLite database stores the discovered groups, selected group, service status, and sent reminders. On a plan with ephemeral storage, group selection and stop status can reset when the platform replaces the instance. Use persistent storage for durable settings.
 
-Send `/ask` or `/ask@YourBotUsername` in the configured group to show the welcome message, the local date, and the Today and Tomorrow buttons. Either button posts the corresponding timetable in the same chat or forum topic. The Web Service handles commands and button presses. Keep the Cron Job for the 04:00 reminder. A free Web Service can sleep when idle, so the first response after idle time can be delayed.
+For the 04:00 Myanmar reminder, create a **separate Render Cron Job** using the same repository and build command. Set the cron expression to `30 21 * * *` (UTC) and the run command to `python bot.py --trigger-reminder`. Set `BOT_SERVICE_URL` to the public HTTPS origin of the Web Service and set its `TELEGRAM_WEBHOOK_SECRET` to the same value as the Web Service. Remove any older `--send-once` cron configuration when switching to this setup. The Cron Job asks the Web Service to send the reminder using the selected group and service state. A free Web Service can take longer to answer while waking up.
+
+## Group and admin controls
+
+- Add the bot to the target group. If it was already present when the webhook was enabled, send `/register@YourBotUsername` as the configured admin in that group.
+- In a private chat with the bot, use `/admin` to open the admin panel. Choose **Group list** and tap the destination group. Use **Search groups** or `/gps name` to find it. The configured bot admin must also be a Telegram admin in the group to select it.
+- Use **Stop service** to pause the timetable commands, buttons, and scheduled reminder. Use **Resume service** to re-enable them. The private admin panel remains available.
+- In the selected group, `/ask` opens the welcome message and the Today and Tomorrow buttons. These buttons post the corresponding timetable in the same group or topic.
+- Use the **Mute** or **Ban** keys for instructions. In the selected group, reply to the member's message with `/mute@YourBotUsername 60` or `/ban@YourBotUsername`. Mute requires a supergroup. The bot needs Telegram's **Restrict Members** admin permission. Telegram can remove a banned member's previous messages in a supergroup.
 
 Keep your Telegram token and the real timetable out of public commits. The example uses fictional class information.
