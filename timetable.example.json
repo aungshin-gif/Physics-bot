@@ -1,0 +1,21 @@
+{
+  "room": "Example room",
+  "courses": {
+    "PHYS 101": {
+      "name": "Example physics course",
+      "teachers": ["Example lecturer"]
+    }
+  },
+  "days": {
+    "mon": [
+      {"time": "09:00–09:50", "type": "Lecture", "course": "PHYS 101", "periods": 1},
+      {"time": "13:00–14:45", "type": "Practical", "course": "PHYS 101", "periods": 2}
+    ],
+    "tue": [],
+    "wed": [],
+    "thu": [],
+    "fri": [],
+    "sat": [],
+    "sun": []
+  }
+}
