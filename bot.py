@@ -29,6 +29,7 @@ DAY_NAMES = ("တနင်္လာ", "အင်္ဂါ", "ဗုဒ္ဓဟ�
 SEND_HOUR = 4
 RETRY_WINDOW_MINUTES = 5
 TIMETABLE_DAYS = {"timetable:today": 0, "timetable:tomorrow": 1}
+TIME_RANGE_SEPARATOR = re.compile(r"\s*[–—-]\s*")
 
 
 def timetable_keyboard():
@@ -120,7 +121,7 @@ def format_timetable(day, timetable):
     classes = sorted(
         timetable["days"][WEEKDAYS[weekday]],
         key=lambda entry: datetime.strptime(
-            re.split(r"[–—-]", entry["time"], maxsplit=1)[0].strip(), "%H:%M"
+            TIME_RANGE_SEPARATOR.split(entry["time"], maxsplit=1)[0].strip(), "%H:%M"
         ).time(),
     )
     practical = [entry for entry in classes if entry["type"] == "Practical"]
@@ -142,15 +143,17 @@ def format_timetable(day, timetable):
         blocks.append({"type": "paragraph", "text": "ဒီနေ့ အတန်းမရှိပါ။"})
         return payload
 
-    rows = [("အချိန်", "ဘာသာရပ် / အမျိုးအစား", "ဆရာ/ဆရာမ")]
+    rows = [("အချိန်\nစ / ဆုံး", "အမျိုးအစား / ဘာသာရပ်", "ဆရာ/ဆရာမ")]
     for entry in classes:
         code = entry.get("course")
         course = timetable["courses"][code] if code else None
         title = f"{code} · {course['name']}" if course else entry["title"]
         if entry["type"] != "Other":
-            title += f" ({entry['type']})"
+            title = f"{entry['type']}\n{title}"
         teachers = "၊ ".join(course.get("teachers", [])) if course else ""
-        rows.append((entry["time"], title, teachers or "—"))
+        # Stack complete clock times in the narrow Telegram table column.
+        time_cell = "\n".join(TIME_RANGE_SEPARATOR.split(entry["time"].strip(), maxsplit=1))
+        rows.append((time_cell, title, teachers or "—"))
 
     blocks.append({
         "type": "table",
@@ -159,9 +162,13 @@ def format_timetable(day, timetable):
         "is_compact": True,
         "cells": [
             [
-                {"text": text, "is_header": True, "align": "left", "valign": "middle"}
-                if index == 0 else {"text": text, "align": "left", "valign": "top"}
-                for text in row
+                {
+                    "text": text,
+                    "align": "center" if column == 0 else "left",
+                    "valign": "middle" if index == 0 else "top",
+                    **({"is_header": True} if index == 0 else {}),
+                }
+                for column, text in enumerate(row)
             ]
             for index, row in enumerate(rows)
         ],
@@ -205,8 +212,10 @@ def timetable_payload(day, path):
 def print_preview(payload):
     for block in payload["rich_message"]["blocks"]:
         if block["type"] == "table":
-            for row in block["cells"]:
-                print(" | ".join(cell["text"] for cell in row))
+            for index, row in enumerate(block["cells"]):
+                time_text = row[0]["text"].replace("\n", " " if index == 0 else "–")
+                title_text = row[1]["text"].replace("\n", " · ")
+                print(" | ".join((time_text, title_text, row[2]["text"])))
         else:
             print(block["text"])
     for row in payload.get("reply_markup", {}).get("inline_keyboard", []):
