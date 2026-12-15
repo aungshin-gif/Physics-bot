@@ -88,6 +88,16 @@ def telegram(token, method, **payload):
         with http_client.open(request, timeout=15) as response:
             result = json.load(response)
     except HTTPError as error:
+        with error:
+            if method == "editMessageText" and error.code == 400:
+                try:
+                    details = json.loads(error.read(4096))
+                except (OSError, ValueError):
+                    details = {}
+                if isinstance(details, dict) and str(details.get("description", "")).lower().startswith(
+                    "bad request: message is not modified"
+                ):
+                    return None
         raise TelegramError(f"Telegram {method} failed (HTTP {error.code}).") from None
     except (URLError, TimeoutError, ValueError):
         raise TelegramError(f"Telegram {method} did not return a usable response.") from None
@@ -386,9 +396,17 @@ def handle_update(update, token, bot, admin_id, zone, timetable_path, db):
                 text="အတန်းဇယားဖိုင်ကို ဖတ်လို့မရသေးပါ။ Group admin ကို အသိပေးပါ။",
             )
             return
-        telegram(token, "sendRichMessage", **destination, **payload)
         try:
-            telegram(token, "answerCallbackQuery", callback_query_id=callback["id"])
+            api("editMessageText", chat_id=chat_id, message_id=message["message_id"], **payload)
+        except TelegramError as error:
+            logging.warning("%s", error)
+            api(
+                "answerCallbackQuery", callback_query_id=callback["id"], show_alert=True,
+                text="ဒီ message ကို ပြောင်းလို့မရသေးပါ။ /ask ပြန်ရိုက်ပြီး စမ်းပါ။",
+            )
+            return
+        try:
+            api("answerCallbackQuery", callback_query_id=callback["id"])
         except TelegramError as error:
             logging.warning("%s", error)
         return
@@ -397,12 +415,17 @@ def handle_update(update, token, bot, admin_id, zone, timetable_path, db):
         return
     weekday = DAY_NAMES[today.weekday()]
     welcome = (
-        "👋 Welcome to Physics SEM 3 Bot.\n\n"
         f"📅 Today · {weekday}နေ့ {today:%d-%m-%Y}\n"
         "အောက်က ခလုတ်တွေနဲ့ ဒီနေ့ သို့မဟုတ် မနက်ဖြန် အတန်းဇယားကို ကြည့်နိုင်ပါတယ်။\n"
         "ဘာသာရပ်၊ ဆရာ/ဆရာမ၊ Lecture အချိန်နဲ့ Practical အကြိမ်ရေကို ဇယားမှာ ပြထားပါတယ်။"
     )
-    telegram(token, "sendMessage", **destination, text=welcome, reply_markup=timetable_keyboard())
+    api(
+        "sendRichMessage", **destination, reply_markup=timetable_keyboard(),
+        rich_message={"blocks": [
+            {"type": "heading", "size": 3, "text": "👋 Welcome to Physics SEM 3 Bot."},
+            {"type": "paragraph", "text": welcome},
+        ]},
+    )
 
 
 def read_secret(variable, optional=False):
