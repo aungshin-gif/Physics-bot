@@ -111,7 +111,7 @@ def allow_timetable_request(db, chat_id, actor_id):
             "FROM timetable_requests WHERE chat_id = ?",
             (actor_id, now - 10, chat_id),
         ).fetchone()
-        if counts["group_count"] >= 15 or counts["actor_count"] >= 4:
+        if counts["group_count"] >= 15 or counts["actor_count"] >= 5:
             return False
         db.execute("INSERT INTO timetable_requests VALUES (?, ?, ?)", (chat_id, actor_id, now))
     return True

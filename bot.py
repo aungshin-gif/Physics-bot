@@ -23,6 +23,7 @@ from group_admin import (
     DATABASE_ERRORS, accept_update, admin_action, admin_menu, allow_timetable_request, confirm_ban,
     group_list, init_state, membership_is_admin, moderate, open_state, remember_group, selection,
 )
+from weather import OPEN_METEO_URL, WeatherUnavailable, weather_summary
 
 WEEKDAYS = ("mon", "tue", "wed", "thu", "fri", "sat", "sun")
 DAY_NAMES = ("တနင်္လာ", "အင်္ဂါ", "ဗုဒ္ဓဟူး", "ကြာသပတေး", "သောကြာ", "စနေ", "တနင်္ဂနွေ")
@@ -31,19 +32,35 @@ SEND_HOUR = 4
 RETRY_WINDOW_MINUTES = 5
 TIMETABLE_DAYS = {"timetable:today": 0, "timetable:tomorrow": 1}
 WEEKLY_CALLBACK = "timetable:weekly"
-TIMETABLE_CALLBACKS = {*TIMETABLE_DAYS, WEEKLY_CALLBACK}
+WEATHER_CALLBACK = "weather:maubin"
+VIEW_CALLBACKS = {*TIMETABLE_DAYS, WEEKLY_CALLBACK, WEATHER_CALLBACK}
+WEATHER_UNAVAILABLE = "မအူပင်မြို့ မိုးလေဝသခန့်မှန်းချက် ခဏရယူလို့မရသေးပါ။ နောက်မှ ပြန်စမ်းပါ။"
 CLASS_LABELS = {"Lecture": "📖 Lecture", "Practical": "🔬 Practical", "Tutorial": "📝 Tutorial"}
 TIME_RANGE_SEPARATOR = re.compile(r"\s*[–—-]\s*")
 
 
-def timetable_keyboard():
+def view_keyboard():
     return {"inline_keyboard": [
         [
             {"text": "📅 Today", "style": "success", "callback_data": "timetable:today"},
             {"text": "🗓 Tomorrow", "style": "primary", "callback_data": "timetable:tomorrow"},
         ],
-        [{"text": "🗂 Weekly Timetable", "style": "primary", "callback_data": WEEKLY_CALLBACK}],
+        [
+            {"text": "🗂 Weekly Timetable", "style": "primary", "callback_data": WEEKLY_CALLBACK},
+            {"text": "🌦 Weather", "style": "primary", "callback_data": WEATHER_CALLBACK},
+        ],
     ]}
+
+
+def weather_payload():
+    return {
+        "rich_message": {"blocks": [
+            {"type": "heading", "size": 3, "text": "🌦 မအူပင်တက္ကသိုလ်အနီး မိုးလေဝသ"},
+            {"type": "paragraph", "text": weather_summary()},
+            {"type": "paragraph", "text": {"type": "url", "text": "Open-Meteo", "url": OPEN_METEO_URL}},
+        ], "skip_entity_detection": True},
+        "reply_markup": view_keyboard(),
+    }
 
 
 class TelegramError(Exception):
@@ -158,7 +175,7 @@ def format_timetable(day, timetable):
     ]
     payload = {
         "rich_message": {"blocks": blocks, "skip_entity_detection": True},
-        "reply_markup": timetable_keyboard(),
+        "reply_markup": view_keyboard(),
     }
     if not classes:
         blocks.append({"type": "paragraph", "text": "ဒီနေ့ အတန်းမရှိပါ။"})
@@ -231,7 +248,7 @@ def format_weekly(today, timetable):
         blocks.append(details)
     return {
         "rich_message": {"blocks": blocks, "skip_entity_detection": True},
-        "reply_markup": timetable_keyboard(),
+        "reply_markup": view_keyboard(),
     }
 
 
@@ -412,8 +429,8 @@ def handle_update(update, token, bot, admin_id, zone, timetable_path, db):
         confirm_ban(db, api, nonce, chat_id, admin_id, bot["id"], callback["id"])
         return
     if not current["enabled"]:
-        if callback and callback.get("data") in TIMETABLE_CALLBACKS:
-            api("answerCallbackQuery", callback_query_id=callback["id"], text="Timetable service ရပ်ထားပါတယ်။")
+        if callback and callback.get("data") in VIEW_CALLBACKS:
+            api("answerCallbackQuery", callback_query_id=callback["id"], text="Bot service ရပ်ထားပါတယ်။")
         return
     destination = {"chat_id": chat_id}
     if message.get("is_topic_message") and message.get("message_thread_id"):
@@ -422,16 +439,25 @@ def handle_update(update, token, bot, admin_id, zone, timetable_path, db):
     today = datetime.now(zone).date()
     if callback:
         action = callback.get("data")
-        if action not in TIMETABLE_CALLBACKS or not allow_timetable_request(db, chat_id, actor):
+        if action not in VIEW_CALLBACKS or not allow_timetable_request(db, chat_id, actor):
             return
-        day = today + timedelta(days=TIMETABLE_DAYS.get(action, 0))
+        error_text = None
         try:
-            payload = timetable_payload(day, timetable_path, weekly=action == WEEKLY_CALLBACK)
+            if action == WEATHER_CALLBACK:
+                payload = weather_payload()
+            else:
+                day = today + timedelta(days=TIMETABLE_DAYS.get(action, 0))
+                payload = timetable_payload(day, timetable_path, weekly=action == WEEKLY_CALLBACK)
+        except WeatherUnavailable as error:
+            logging.warning("%s", error)
+            error_text = WEATHER_UNAVAILABLE
         except TimetableError as error:
             logging.warning("%s", error)
+            error_text = "အတန်းဇယားဖိုင်ကို ဖတ်လို့မရသေးပါ။ Group admin ကို အသိပေးပါ။"
+        if error_text:
             api(
                 "answerCallbackQuery", callback_query_id=callback["id"], show_alert=True,
-                text="အတန်းဇယားဖိုင်ကို ဖတ်လို့မရသေးပါ။ Group admin ကို အသိပေးပါ။",
+                text=error_text,
             )
             return
         try:
@@ -449,15 +475,24 @@ def handle_update(update, token, bot, admin_id, zone, timetable_path, db):
             logging.warning("%s", error)
         return
 
-    if command != "/ask" or not allow_timetable_request(db, chat_id, actor):
+    if command not in {"/ask", "/weather"} or not allow_timetable_request(db, chat_id, actor):
+        return
+    if command == "/weather":
+        try:
+            payload = weather_payload()
+        except WeatherUnavailable as error:
+            logging.warning("%s", error)
+            api("sendMessage", **destination, text=WEATHER_UNAVAILABLE)
+            return
+        api("sendRichMessage", **destination, **payload)
         return
     weekday = DAY_NAMES[today.weekday()]
     welcome = (
         f"📅 ဒီနေ့ · {weekday}နေ့ {today:%d-%m-%Y}\n"
-        "ဒီနေ့၊ မနက်ဖြန် သို့မဟုတ် တစ်ပတ်စာ အတန်းဇယားကို အောက်က ခလုတ်တွေနဲ့ ကြည့်နိုင်ပါတယ်။"
+        "အောက်က ခလုတ်တွေနဲ့ အတန်းဇယားနဲ့ မအူပင်မြို့ မိုးလေဝသကို ကြည့်နိုင်ပါတယ်။"
     )
     api(
-        "sendRichMessage", **destination, reply_markup=timetable_keyboard(),
+        "sendRichMessage", **destination, reply_markup=view_keyboard(),
         rich_message={"blocks": [
             {"type": "heading", "size": 3, "text": "👋 Welcome to Physics SEM 3 Bot."},
             {"type": "paragraph", "text": welcome},
